@@ -1,0 +1,10 @@
+# Build outputs & generated binary resources
+dist/
+*.syso
+*.exe~
+*.tmp
+*.bak
+
+# Runtime data / local credentials
+.hushgate/
+.hushgate-server/
