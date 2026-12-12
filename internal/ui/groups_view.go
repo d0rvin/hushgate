@@ -5,10 +5,26 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/d0rvin/hushgate/internal/model"
 	mdui "github.com/egoist/mygo/ui"
 )
+
+func (a *App) expandOnlyGroup(groupID string) {
+	clear(a.expandedGroups)
+	if groupID != "" {
+		a.expandedGroups[groupID] = true
+	}
+}
+
+func (a *App) toggleGroupExpanded(groupID string) {
+	if a.expandedGroups[groupID] {
+		clear(a.expandedGroups)
+		return
+	}
+	a.expandOnlyGroup(groupID)
+}
 
 func (a *App) renderGroupsView(c *mdui.Context, snap model.Snapshot, pal palette) {
 	th := c.Theme()
@@ -23,23 +39,6 @@ func (a *App) renderGroupsView(c *mdui.Context, snap model.Snapshot, pal palette
 		mdui.Row(c).Gap(8).AlignItems(mdui.Center).Children(func() {
 			if len(snap.Config.Groups) > 0 {
 				mdui.SearchField(c, &a.searchQuery).Width(168).Placeholder(a.tr("groups.search"))
-
-				allOpen := true
-				for _, g := range snap.Config.Groups {
-					if !a.expandedGroups[g.ID] {
-						allOpen = false
-						break
-					}
-				}
-				expLabel := a.tr("groups.expand_all")
-				if allOpen {
-					expLabel = a.tr("groups.collapse_all")
-				}
-				if mdui.Button(c, expLabel).Clicked() {
-					for _, g := range snap.Config.Groups {
-						a.expandedGroups[g.ID] = !allOpen
-					}
-				}
 			}
 
 			if mdui.PrimaryButton(c, a.tr("groups.new")).Clicked() {
@@ -132,7 +131,8 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 
 	isOpen := a.expandedGroups[grp.ID] || forceOpen
 
-	mdui.Column(c).Key("grp-sec-" + grp.ID).FillWidth().Gap(8).Children(func() {
+	mdui.Column(c).Key("grp-sec-" + grp.ID).FillWidth().Gap(8).
+		Transition(mdui.ElementTransition{Position: true, Duration: 200 * time.Millisecond, Ease: mdui.EaseOut}).Children(func() {
 		// 1. PARENT CARD: Independent elevated pure-white card (Clash Verge style)
 		parentCard := mdui.Row(c).FillWidth().Padding(13, 16).Radius(12).
 			Background(pal.cardBg).Border(1, pal.cardBorder).Shadow(0, 2, 8, 0, pal.cardShadow).
@@ -140,10 +140,10 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 
 		parentCard.Children(func() {
 			// Left clickable region toggles expand/collapse
-			left := mdui.Column(c).Grow(1).MinWidth(0).Gap(5).Cursor(mdui.CursorPointer).Children(func() {
-				mdui.Row(c).Gap(8).AlignItems(mdui.Center).Children(func() {
-					mdui.Box(c).Size(9, 9).Radius(5).Background(dotColor)
-					mdui.Text(c, grp.Name).FontSize(14).Bold().TextColor(th.Text).NoWrap()
+			left := mdui.Column(c).Grow(1).MinWidth(0).Gap(5).Clip().Cursor(mdui.CursorPointer).Children(func() {
+				mdui.Row(c).FillWidth().MinWidth(0).Gap(8).AlignItems(mdui.Center).Children(func() {
+					mdui.Box(c).Size(9, 9).Radius(5).Shrink(0).Background(dotColor)
+					mdui.Text(c, grp.Name).FontSize(14).Bold().TextColor(th.Text).Grow(1).MinWidth(0).SingleLine()
 				})
 				gwLabel := gw.Name
 				gwColor := th.TextMuted
@@ -151,20 +151,20 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 					gwLabel = a.tr("groups.no_gw")
 					gwColor = th.Warning
 				}
-				mdui.Row(c).Gap(6).AlignItems(mdui.Center).PaddingLeft(17).Children(func() {
+				mdui.Row(c).FillWidth().MinWidth(0).Gap(6).AlignItems(mdui.Center).PaddingLeft(17).Children(func() {
 					softPill(c, statusWord, statusPillBg, statusPillFg, mdui.Color{})
-					mdui.Text(c, gwLabel).FontSize(12).TextColor(gwColor).NoWrap()
+					mdui.Text(c, gwLabel).FontSize(12).TextColor(gwColor).Grow(1).MinWidth(0).SingleLine()
 				})
 			})
 			if left.Clicked() {
-				a.expandedGroups[grp.ID] = !a.expandedGroups[grp.ID]
+				a.toggleGroupExpanded(grp.ID)
 			}
 
 			// Right Clean Borderless Icon Toolbar + Direct Delete + Switch + Soft Blue Count Pill + Chevron
 			delKey := "grp:" + grp.ID
 			mdui.Row(c).Gap(4).AlignItems(mdui.Center).Children(func() {
 				if iconBtn(c, "probe-"+grp.ID, 28, a.icons.ActProbe, a.tr("groups.probe"), mdui.Color{}) {
-					a.expandedGroups[grp.ID] = true
+					a.expandOnlyGroup(grp.ID)
 					if !grp.Enabled || snap.PausedAll {
 						a.showToast(a.tr("groups.probe_need_enable"))
 					} else if gwSt.State != model.GatewayConnected {
@@ -201,21 +201,27 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 
 				countPill(c, len(grp.Rules))
 
-				chev := a.icons.ActChevronRight
 				chevTip := a.tr("groups.expand")
 				if isOpen {
-					chev = a.icons.ActChevronDown
 					chevTip = a.tr("groups.collapse")
 				}
-				if iconBtn(c, "exp-"+grp.ID, 28, chev, chevTip, mdui.Color{}) {
-					a.expandedGroups[grp.ID] = !a.expandedGroups[grp.ID]
+				if chevronBtn(c, "exp-"+grp.ID, 28, a.icons.ActChevronRight, isOpen, chevTip) {
+					a.toggleGroupExpanded(grp.ID)
 				}
 			})
 		})
 
 		// 2. CHILD CONTAINER: Indented with soft vertical tree connector + 2-column floating child cards!
 		if isOpen {
-			mdui.Row(c).FillWidth().PaddingLeft(10).Gap(10).AlignItems(mdui.Stretch).Children(func() {
+			mdui.Row(c).Key("grp-body-"+grp.ID).FillWidth().PaddingLeft(10).Gap(10).AlignItems(mdui.Stretch).
+				Transition(mdui.ElementTransition{
+					Duration:     200 * time.Millisecond,
+					Ease:         mdui.EaseOut,
+					ExitDuration: 200 * time.Millisecond,
+					ExitEase:     mdui.EaseOut,
+					Enter:        &mdui.Motion{Collapse: true, Y: -4, Opacity: 0},
+					Exit:         &mdui.Motion{Collapse: true, Y: -4, Opacity: 0},
+				}).Children(func() {
 				// Soft vertical hierarchy guide bar making Parent -> Child unmistakably clear
 				mdui.Box(c).Width(2).Radius(1).Background(pal.treeLine).MarginY(4)
 
@@ -315,20 +321,20 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 
 	card.Children(func() {
 		// Row 1 + Row 2 clickable area copies local address
-		clickBody := mdui.Column(c).FillWidth().MinWidth(0).Gap(4).Cursor(mdui.CursorPointer).Tooltip(fmt.Sprintf("%s → %s", listenDisplay, rule.RemoteAddr)).Children(func() {
-			mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(6).Children(func() {
+		clickBody := mdui.Column(c).FillWidth().MinWidth(0).Gap(4).Clip().Cursor(mdui.CursorPointer).Tooltip(fmt.Sprintf("%s → %s", listenDisplay, rule.RemoteAddr)).Children(func() {
+			mdui.Row(c).FillWidth().MinWidth(0).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(6).Children(func() {
 				mdui.Row(c).Grow(1).MinWidth(0).Gap(7).AlignItems(mdui.Center).Children(func() {
-					mdui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
-					mdui.Text(c, rule.Name).FontSize(13).Bold().TextColor(th.Text).NoWrap()
+					mdui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(dotColor)
+					mdui.Text(c, rule.Name).FontSize(13).Bold().TextColor(th.Text).Grow(1).MinWidth(0).SingleLine()
 				})
-				stEl := mdui.Text(c, statusText).FontSize(12).Bold().TextColor(statusColor).NoWrap()
+				stEl := mdui.Text(c, statusText).FontSize(12).Bold().TextColor(statusColor).Shrink(0).NoWrap()
 				if statusTip != "" {
 					stEl.Tooltip(statusTip)
 				}
 			})
 
 			mdui.Text(c, fmt.Sprintf("%s → %s", listenDisplay, rule.RemoteAddr)).
-				FontSize(11.5).TextColor(th.TextMuted).PaddingLeft(14).NoWrap()
+				FontSize(11.5).TextColor(th.TextMuted).FillWidth().PaddingLeft(14).SingleLine()
 		})
 		if clickBody.Clicked() {
 			a.copyToClipboard(copyAddr, fmt.Sprintf("%s (%s)", rule.Name, copyAddr))
@@ -428,13 +434,13 @@ func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot, pal palette
 			a.groupFormErr = a.tr("err.save_failed")
 		} else {
 			if a.groupEditID == "" {
-				a.expandedGroups[grp.ID] = true
+				a.expandOnlyGroup(grp.ID)
 			}
 			a.groupModalOpen = false
 		}
 	}
 
-	mdui.Modal(c, &a.groupModalOpen, func() {
+	animatedModal(c, "group", &a.groupModalOpen, func() {
 		mdui.Column(c).Width(400).Padding(4).Gap(14).Children(func() {
 			title := a.tr("modal.group_new")
 			if a.groupEditID != "" {
@@ -578,12 +584,12 @@ func (a *App) renderRuleModal(c *mdui.Context, snap model.Snapshot, pal palette)
 		if err != nil {
 			a.ruleFormErr = a.tr("err.save_failed")
 		} else {
-			a.expandedGroups[a.ruleModalGroupID] = true
+			a.expandOnlyGroup(a.ruleModalGroupID)
 			a.ruleModalOpen = false
 		}
 	}
 
-	mdui.Modal(c, &a.ruleModalOpen, func() {
+	animatedModal(c, "rule", &a.ruleModalOpen, func() {
 		mdui.Column(c).Width(440).Padding(4).Gap(14).Children(func() {
 			title := a.tr("modal.rule_new")
 			if a.ruleEditID != "" {

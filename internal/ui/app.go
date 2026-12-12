@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	mainWindowWidth  = 880
-	mainWindowHeight = 580
-	popoverWidth     = 316
-	popoverMinHeight = 140
-	popoverMaxHeight = 440
+	mainWindowWidth     = 880
+	mainWindowHeight    = 580
+	mainWindowMinWidth  = 760
+	mainWindowMinHeight = 500
+	popoverWidth        = 316
+	popoverHeight       = 380
 )
 
 // palette derives soft, layered elevation surfaces inspired by modern macOS / Clash Verge
@@ -59,7 +60,7 @@ func makePalette(th *mdui.Theme) palette {
 	}
 }
 
-// App owns the MyGo native UI state, fixed-height main window, status-colored tray icon,
+// App owns the MyGo native UI state, resizable main window, status-colored tray icon,
 // and tray-anchored Popover flyout. All networking stays strictly inside tunnel.Engine.
 type App struct {
 	engine *tunnel.Engine
@@ -75,11 +76,14 @@ type App struct {
 	tray    *mygo.Tray
 
 	// Pure UI state (mutated on the UI thread).
-	activeTab      string // "groups" | "gateways" | "connections" | "logs" | "settings"
-	searchQuery    string
-	expandedGroups map[string]bool
-	connTabIdx     int // 0=active, 1=closed
-	connFilter     string
+	activeTab            string  // "groups" | "gateways" | "connections" | "logs" | "settings"
+	tabDir               float32 // +1 moving down sidebar, -1 moving up
+	searchQuery          string
+	expandedGroups       map[string]bool
+	popoverExpandedGroup string
+	connTabIdx           int     // 0=active, 1=closed
+	connTabDir           float32 // +1 active->closed, -1 closed->active
+	connFilter           string
 
 	// Toast banner (shown in both main window and tray popover).
 	toastMsg   string
@@ -145,7 +149,9 @@ func NewApp(engine *tunnel.Engine) *App {
 		connSnap:       engine.ConnSnapshot(),
 		lastHealth:     snap.Health,
 		activeTab:      "groups",
+		tabDir:         1,
 		expandedGroups: make(map[string]bool), // All collapsed by default (Clash style)
+		connTabDir:     1,
 		stopTrafficCh:  make(chan struct{}),
 	}
 }
@@ -197,15 +203,14 @@ func (a *App) Run() error {
 }
 
 func (a *App) setupTrayAndWindows() {
-	// 1. Main Window with FIXED height; stays hidden in tray when launched automatically at OS login!
+	// 1. Resizable Main Window (remembers user size/position); stays hidden in tray when launched automatically at OS login!
 	a.mainWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "HushGate",
 		Width:     mainWindowWidth,
 		Height:    mainWindowHeight,
-		MinWidth:  mainWindowWidth,
-		MaxWidth:  mainWindowWidth,
-		MinHeight: mainWindowHeight,
-		MaxHeight: mainWindowHeight,
+		MinWidth:  mainWindowMinWidth,
+		MinHeight: mainWindowMinHeight,
+		StateKey:  "main",
 		Hidden:    mygo.App.WasOpenedAtLogin(),
 		Content:   mdui.View(a.viewMainWindow),
 	})
@@ -247,13 +252,16 @@ func (a *App) setupTrayAndWindows() {
 
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "hushgate-tray",
-		Icon:           a.icons.For(a.lastHealth),
-		IconIsTemplate: false,
+		Icon:           a.icons.TrayFor(a.lastHealth),
+		IconIsTemplate: a.icons.TrayIsTemplate(),
 		ToolTip:        "HushGate",
 	})
 	if err == nil {
 		a.tray = tray
 		tray.OnRightClick(func() {
+			if a.flyout != nil && a.flyout.IsVisible() {
+				a.flyout.Hide()
+			}
 			a.syncTrayMenuLabels(trayMenu)
 			tray.SetMenu(trayMenu)
 			tray.PopUpMenu()
@@ -265,16 +273,11 @@ func (a *App) setupTrayAndWindows() {
 			Placement:    mygo.PlacementBottom,
 			Gap:          6,
 			Width:        popoverWidth,
-			Height:       popoverMinHeight,
-			FitContent:   true,
-			MinWidth:     popoverWidth,
-			MaxWidth:     popoverWidth,
-			MinHeight:    popoverMinHeight,
-			MaxHeight:    popoverMaxHeight,
+			Height:       popoverHeight,
 			Focusable:    true,
 			Hidden:       true,
 			Shadow:       true,
-			Popover:      true,
+			Popover:      false,
 			CornerRadius: 12,
 			Content:      mdui.View(a.viewTrayPopover),
 		})
@@ -294,6 +297,9 @@ func (a *App) setupTrayAndWindows() {
 			if a.flyout.IsVisible() {
 				a.flyout.Hide()
 			} else {
+				// Re-anchor against the current tray icon bounds before showing
+				// (menu bar items can shift or be clicked on another display).
+				a.flyout.SetAnchor(mygo.Rectangle{})
 				a.flyout.Show()
 			}
 		})
@@ -343,7 +349,7 @@ func (a *App) refreshFromEngine() {
 
 	if a.tray != nil {
 		if snap.Health != prevHealth {
-			_ = a.tray.SetIcon(a.icons.For(snap.Health), false)
+			_ = a.tray.SetIcon(a.icons.TrayFor(snap.Health), a.icons.TrayIsTemplate())
 			if a.mainWin != nil {
 				_ = a.mainWin.SetIcon(a.icons.WindowFor(snap.Health))
 			}
@@ -395,6 +401,23 @@ func (a *App) trafficRefreshLoop() {
 	}
 }
 
+var tabOrder = map[string]int{
+	"groups":      0,
+	"gateways":    1,
+	"connections": 2,
+	"logs":        3,
+	"settings":    4,
+}
+
+type (
+	navPillMatch struct{}
+	connSegMatch struct{}
+)
+
+var (
+	navPillSpring = mdui.Animation{Spring: mdui.SpringOptions{Duration: 220 * time.Millisecond, Bounce: 0.04}}
+)
+
 func (a *App) getActiveTab() string {
 	a.mu.RLock()
 	tab := a.activeTab
@@ -402,9 +425,26 @@ func (a *App) getActiveTab() string {
 	return tab
 }
 
+func (a *App) getActiveTabAndDir() (string, float32) {
+	a.mu.RLock()
+	tab, dir := a.activeTab, a.tabDir
+	a.mu.RUnlock()
+	if dir == 0 {
+		dir = 1
+	}
+	return tab, dir
+}
+
 func (a *App) setActiveTab(tab string) {
 	a.mu.Lock()
-	a.activeTab = tab
+	if tab != a.activeTab {
+		if tabOrder[tab] < tabOrder[a.activeTab] {
+			a.tabDir = -1
+		} else {
+			a.tabDir = 1
+		}
+		a.activeTab = tab
+	}
 	a.mu.Unlock()
 }
 
@@ -600,22 +640,35 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 		// Subtle vertical divider
 		mdui.Box(c).Width(1).FillHeight().Background(pal.cardBorder)
 
-		// Right Fixed-Height Scrollable Cool-Gray Canvas
-		mdui.Column(c).Grow(1).FillHeight().MinWidth(0).Background(pal.canvasBg).Children(func() {
-			mdui.Scroll(c).Grow(1).FillWidth().Children(func() {
-				mdui.Column(c).FillWidth().Padding(20, 22).Gap(14).Children(func() {
-					switch a.getActiveTab() {
-					case "groups":
-						a.renderGroupsView(c, snap, pal)
-					case "gateways":
-						a.renderGatewaysView(c, snap, pal)
-					case "connections":
-						a.renderConnectionsView(c, pal)
-					case "logs":
-						a.renderLogsView(c, snap, pal)
-					case "settings":
-						a.renderSettingsView(c, snap, pal)
-					}
+		// Right Scrollable Cool-Gray Canvas with smooth directional page transition
+		tab, dir := a.getActiveTabAndDir()
+		stage := mdui.Box(c).Grow(1).FillHeight().MinWidth(0).Background(pal.canvasBg).Clip().
+			ChildExit(mdui.Motion{Y: -10 * dir, Opacity: 0})
+		stage.Children(func() {
+			mdui.Column(c).Key("tab-page-"+tab).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+				Transition(mdui.ElementTransition{
+					Duration:     180 * time.Millisecond,
+					Ease:         mdui.EaseOut,
+					ExitDuration: 110 * time.Millisecond,
+					ExitEase:     mdui.EaseOut,
+					Enter:        &mdui.Motion{Y: 12 * dir, Opacity: 0},
+					Exit:         &mdui.Motion{Y: -10 * dir, Opacity: 0},
+				}).Children(func() {
+				mdui.Scroll(c).Key("tab-scroll-"+tab).Grow(1).FillWidth().Children(func() {
+					mdui.Column(c).FillWidth().Padding(20, 22).Gap(14).Children(func() {
+						switch tab {
+						case "groups":
+							a.renderGroupsView(c, snap, pal)
+						case "gateways":
+							a.renderGatewaysView(c, snap, pal)
+						case "connections":
+							a.renderConnectionsView(c, pal)
+						case "logs":
+							a.renderLogsView(c, snap, pal)
+						case "settings":
+							a.renderSettingsView(c, snap, pal)
+						}
+					})
 				})
 			})
 		})
@@ -630,8 +683,15 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 	// Floating Copy/Status Toast
 	if a.toastMsg != "" && time.Now().Before(a.toastUntil) {
 		mdui.Overlay(c, func() {
-			mdui.Box(c).Absolute().Right(20).Bottom(18).Padding(8, 14).Radius(10).
-				Background(th.Inverse).Shadow(0, 4, 12, 0, pal.cardShadow).Children(func() {
+			mdui.Box(c).Key("main-toast").Absolute().Right(20).Bottom(18).Padding(8, 14).Radius(10).
+				Background(th.Inverse).Shadow(0, 4, 12, 0, pal.cardShadow).
+				Transition(mdui.ElementTransition{
+					Duration:     160 * time.Millisecond,
+					Ease:         mdui.EaseOut,
+					ExitDuration: 120 * time.Millisecond,
+					Enter:        &mdui.Motion{Y: 8, Opacity: 0},
+					Exit:         &mdui.Motion{Y: 6, Opacity: 0},
+				}).Children(func() {
 				mdui.Text(c, a.toastMsg).FontSize(12).TextColor(th.InverseText)
 			})
 		})
@@ -642,32 +702,37 @@ func (a *App) renderNavItem(c *mdui.Context, id string, icon *mdui.SVG, label st
 	th := c.Theme()
 	selected := a.getActiveTab() == id
 
-	bg := mdui.Color{}
 	fg := th.TextMuted
 	if selected {
-		bg = th.Accent.Alpha(0.12)
 		fg = th.Accent
 	}
 
-	el := mdui.Row(c).Key("nav-"+id).FillWidth().Padding(10, 14).Radius(10).Gap(10).
-		Background(bg).Cursor(mdui.CursorPointer).Justify(mdui.SpaceBetween).AlignItems(mdui.Center)
+	el := mdui.Box(c).Key("nav-"+id).FillWidth().Radius(10).Cursor(mdui.CursorPointer)
 	if !selected && el.Hovered() {
 		el.Background(th.Text.Alpha(0.04))
 		fg = th.Text
 	}
+	el.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
 	el.Children(func() {
-		mdui.Row(c).Gap(13).AlignItems(mdui.Center).Children(func() {
-			if icon != nil {
-				mdui.Icon(c, icon).FontSize(16).TextColor(fg)
-			}
-			txt := mdui.Text(c, label).FontSize(13.5).TextColor(fg)
-			if selected {
-				txt.Bold()
+		if selected {
+			mdui.Box(c).Key("nav-pill-"+id).Absolute().Left(0).Top(0).Right(0).Bottom(0).Radius(10).
+				Background(th.Accent.Alpha(0.12)).PassThrough().ZIndex(0).
+				Transition(mdui.ElementTransition{Match: navPillMatch{}, Animation: &navPillSpring})
+		}
+		mdui.Row(c).FillWidth().Padding(10, 14).Gap(10).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).ZIndex(1).Children(func() {
+			mdui.Row(c).Gap(13).AlignItems(mdui.Center).Children(func() {
+				if icon != nil {
+					mdui.Icon(c, icon).FontSize(16).TextColor(fg)
+				}
+				txt := mdui.Text(c, label).FontSize(13.5).TextColor(fg)
+				if selected {
+					txt.Bold()
+				}
+			})
+			if badge > 0 {
+				countPill(c, badge)
 			}
 		})
-		if badge > 0 {
-			countPill(c, badge)
-		}
 	})
 	if el.Clicked() {
 		a.setActiveTab(id)
@@ -675,6 +740,54 @@ func (a *App) renderNavItem(c *mdui.Context, id string, icon *mdui.SVG, label st
 			a.refreshConnections()
 		}
 	}
+}
+
+// animatedModal wraps DialogBase with subtle backdrop fade and card scale/slide-in motion.
+func animatedModal(c *mdui.Context, key string, open *bool, fn func()) {
+	th := c.Theme()
+	w, h := c.Size()
+	mdui.DialogBase(c, open, func(back, panel mdui.Element) {
+		back.Key("modal-back-" + key).Background(mdui.RGBA(0, 0, 0, 0.4)).Transition(mdui.ElementTransition{
+			Duration:     150 * time.Millisecond,
+			Ease:         mdui.EaseOut,
+			ExitDuration: 110 * time.Millisecond,
+			Enter:        &mdui.Motion{Opacity: 0},
+			Exit:         &mdui.Motion{Opacity: 0},
+		})
+		panel.Key("modal-panel-"+key).Padding(th.Space(5)).Gap(th.Space(3)).Radius(th.Space(2.5)).
+			Background(th.Background).MaxWidth(w-th.Space(10)).MaxHeight(h-th.Space(10)).
+			Shadow(0, 10, 30, 0, mdui.RGBA(0, 0, 0, 0.3)).Transition(mdui.ElementTransition{
+			Duration: 170 * time.Millisecond,
+			Ease:     mdui.EaseOut,
+			Enter:    &mdui.Motion{Scale: 0.96, Y: 8, Opacity: 0},
+		})
+		fn()
+	})
+}
+
+// chevronBtn renders a smooth 0° <-> 90° rotating disclosure chevron button.
+func chevronBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, open bool, tip string) bool {
+	th := c.Theme()
+	fg := th.TextMuted
+	el := mdui.Box(c).Key(key).Size(size, size).Radius(7).Center().Cursor(mdui.CursorPointer)
+	if tip != "" {
+		el.Tooltip(tip)
+	}
+	if el.Hovered() {
+		el.Background(th.Text.Alpha(0.07))
+		fg = th.Text
+	}
+	el.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
+	targetDeg := float32(0)
+	if open {
+		targetDeg = 90
+	}
+	deg := el.AnimateWith("chev-rot", targetDeg, 180*time.Millisecond, mdui.EaseOut)
+	iconSize := size * 0.54
+	el.Children(func() {
+		mdui.Icon(c, icon).FontSize(iconSize).TextColor(fg).Rotate(deg)
+	})
+	return el.Clicked()
 }
 
 // iconBtn renders a clean borderless icon button with subtle hover tint and tooltip.
@@ -696,6 +809,7 @@ func iconBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, tip stri
 			fg = th.Text
 		}
 	}
+	el.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
 	iconSize := size * 0.54
 	el.Children(func() {
 		mdui.Icon(c, icon).FontSize(iconSize).TextColor(fg)
@@ -705,7 +819,7 @@ func iconBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, tip stri
 
 // softPill renders a delicate Clash-style micro tag pill (e.g. TCP, count badge).
 func softPill(c *mdui.Context, text string, bg, fg, border mdui.Color) {
-	el := mdui.Box(c).Padding(2, 7).Radius(6).Background(bg)
+	el := mdui.Box(c).Shrink(0).Padding(2, 7).Radius(6).Background(bg)
 	if border.A > 0 {
 		el.Border(1, border)
 	}
@@ -717,7 +831,7 @@ func softPill(c *mdui.Context, text string, bg, fg, border mdui.Color) {
 // countPill renders the soft accent-tinted rounded count badge (Clash Verge style).
 func countPill(c *mdui.Context, count int) {
 	th := c.Theme()
-	mdui.Box(c).Padding(2, 8).Radius(10).Background(th.Accent.Alpha(0.12)).Children(func() {
+	mdui.Box(c).Shrink(0).Padding(2, 8).Radius(10).Background(th.Accent.Alpha(0.12)).Children(func() {
 		mdui.Text(c, fmt.Sprintf("%d", count)).FontSize(11).Bold().TextColor(th.Accent).NoWrap()
 	})
 }

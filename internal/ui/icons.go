@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image/color"
 	"image/png"
+	"runtime"
 
 	"github.com/d0rvin/hushgate/internal/model"
 	mdui "github.com/egoist/mygo/ui"
@@ -34,15 +35,51 @@ func PortalGateSVG(gradStart, gradEnd string) string {
 </svg>`, gradStart, gradEnd)
 }
 
+// PortalGateTemplateSVG returns a monochrome transparent-background Portal Gate glyph
+// tailored for macOS menu bar Template images (18pt optical box, alpha-only rendering).
+// macOS automatically tints template images white on dark menu bars and black on light bars.
+func PortalGateTemplateSVG(state model.HealthState) string {
+	// Unified symmetric keyhole silhouette (single closed path: circle at (32,36) r=4.6 + stem x=30..34 to y=51).
+	const keyholePath = `M34 40.14V51A2 2 0 0 1 30 51V40.14A4.6 4.6 0 1 1 34 40.14Z`
+	switch state {
+	case model.HealthReconnecting:
+		// Full-opacity arch with a crisp corner badge dot indicating transient reconnect.
+		return fmt.Sprintf(`<svg viewBox="0 0 64 64" width="64" height="64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 53V30C12 18.954 20.954 10 32 10C43.046 10 52 18.954 52 30V53" stroke="#000000" stroke-width="6.4" stroke-linecap="round"/>
+  <path d="M22.5 52V33C22.5 27.753 26.753 23.5 32 23.5C37.247 23.5 41.5 27.753 41.5 33V52" stroke="#000000" stroke-opacity="0.52" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="%s" fill="#000000"/>
+  <circle cx="55.5" cy="11.5" r="5" fill="#000000"/>
+</svg>`, keyholePath)
+	case model.HealthStandby:
+		// Dimmed monochrome glyph following native macOS standby/paused menu bar conventions.
+		return fmt.Sprintf(`<svg viewBox="0 0 64 64" width="64" height="64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 53V30C12 18.954 20.954 10 32 10C43.046 10 52 18.954 52 30V53" stroke="#000000" stroke-opacity="0.45" stroke-width="6.4" stroke-linecap="round"/>
+  <path d="M22.5 52V33C22.5 27.753 26.753 23.5 32 23.5C37.247 23.5 41.5 27.753 41.5 33V52" stroke="#000000" stroke-opacity="0.24" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="%s" fill="#000000" fill-opacity="0.45"/>
+</svg>`, keyholePath)
+	default:
+		// Active: crisp full-opacity Portal Gate arch & keyhole.
+		return fmt.Sprintf(`<svg viewBox="0 0 64 64" width="64" height="64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 53V30C12 18.954 20.954 10 32 10C43.046 10 52 18.954 52 30V53" stroke="#000000" stroke-width="6.4" stroke-linecap="round"/>
+  <path d="M22.5 52V33C22.5 27.753 26.753 23.5 32 23.5C37.247 23.5 41.5 27.753 41.5 33V52" stroke="#000000" stroke-opacity="0.52" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="%s" fill="#000000"/>
+</svg>`, keyholePath)
+	}
+}
+
 // StatusIcons caches parsed SVGs and crisp rasterized PNGs for all three service health states.
 type StatusIcons struct {
 	ActiveSVG       *mdui.SVG
 	ReconnectingSVG *mdui.SVG
 	StandbySVG      *mdui.SVG
 
-	Active       []byte // 64x64 tray PNG
-	Reconnecting []byte // 64x64 tray PNG
-	Standby      []byte // 64x64 tray PNG
+	Active       []byte // 64x64 colored tray PNG (Windows/Linux)
+	Reconnecting []byte // 64x64 colored tray PNG (Windows/Linux)
+	Standby      []byte // 64x64 colored tray PNG (Windows/Linux)
+
+	TemplateActive       []byte // 64x64 monochrome template tray PNG (macOS)
+	TemplateReconnecting []byte // 64x64 monochrome template tray PNG (macOS)
+	TemplateStandby      []byte // 64x64 monochrome template tray PNG (macOS)
 
 	WindowActive       []byte // 128x128 window/taskbar PNG
 	WindowReconnecting []byte // 128x128 window/taskbar PNG
@@ -64,21 +101,26 @@ type StatusIcons struct {
 	ActPlay         *mdui.SVG
 	ActClose        *mdui.SVG
 	ActChevronRight *mdui.SVG
-	ActChevronDown  *mdui.SVG
 }
 
 func NewStatusIcons() StatusIcons {
 	activeSVG := mdui.MustParseSVG([]byte(PortalGateSVG("#34D399", "#059669")))
 	reconnSVG := mdui.MustParseSVG([]byte(PortalGateSVG("#FBBF24", "#D97706")))
 	standbySVG := mdui.MustParseSVG([]byte(PortalGateSVG("#94A3B8", "#475569")))
+	tplActiveSVG := mdui.MustParseSVG([]byte(PortalGateTemplateSVG(model.HealthActive)))
+	tplReconnSVG := mdui.MustParseSVG([]byte(PortalGateTemplateSVG(model.HealthReconnecting)))
+	tplStandbySVG := mdui.MustParseSVG([]byte(PortalGateTemplateSVG(model.HealthStandby)))
 
 	return StatusIcons{
-		ActiveSVG:          activeSVG,
-		ReconnectingSVG:    reconnSVG,
-		StandbySVG:         standbySVG,
-		Active:             rasterizeSVGToPNG(activeSVG, 64),
-		Reconnecting:       rasterizeSVGToPNG(reconnSVG, 64),
-		Standby:            rasterizeSVGToPNG(standbySVG, 64),
+		ActiveSVG:            activeSVG,
+		ReconnectingSVG:      reconnSVG,
+		StandbySVG:           standbySVG,
+		Active:               rasterizeSVGToPNG(activeSVG, 64),
+		Reconnecting:         rasterizeSVGToPNG(reconnSVG, 64),
+		Standby:              rasterizeSVGToPNG(standbySVG, 64),
+		TemplateActive:       rasterizeSVGToPNG(tplActiveSVG, 64),
+		TemplateReconnecting: rasterizeSVGToPNG(tplReconnSVG, 64),
+		TemplateStandby:      rasterizeSVGToPNG(tplStandbySVG, 64),
 		WindowActive:       rasterizeSVGToPNG(activeSVG, 128),
 		WindowReconnecting: rasterizeSVGToPNG(reconnSVG, 128),
 		WindowStandby:      rasterizeSVGToPNG(standbySVG, 128),
@@ -93,11 +135,10 @@ func NewStatusIcons() StatusIcons {
 		ActTrash:           mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`)),
 		ActCopy:            mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`)),
 		ActRefresh:         mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`)),
-		ActPause:           mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><line x1="10" y1="6" x2="10" y2="18"/><line x1="14" y1="6" x2="14" y2="18"/></svg>`)),
+		ActPause:           mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`)),
 		ActPlay:            mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polygon points="6 4 20 12 6 20 6 4"/></svg>`)),
 		ActClose:           mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`)),
 		ActChevronRight:    mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polyline points="9 6 15 12 9 18"/></svg>`)),
-		ActChevronDown:     mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polyline points="6 9 12 15 18 9"/></svg>`)),
 	}
 }
 
@@ -121,6 +162,27 @@ func (s StatusIcons) For(h model.HealthState) []byte {
 	default:
 		return s.Standby
 	}
+}
+
+// TrayIsTemplate reports whether the current OS uses monochrome template tray icons.
+func (StatusIcons) TrayIsTemplate() bool {
+	return runtime.GOOS == "darwin"
+}
+
+// TrayFor returns the platform-appropriate tray PNG (monochrome template on macOS,
+// status-colored badge on Windows and Linux).
+func (s StatusIcons) TrayFor(h model.HealthState) []byte {
+	if s.TrayIsTemplate() {
+		switch h {
+		case model.HealthActive:
+			return s.TemplateActive
+		case model.HealthReconnecting:
+			return s.TemplateReconnecting
+		default:
+			return s.TemplateStandby
+		}
+	}
+	return s.For(h)
 }
 
 func (s StatusIcons) WindowFor(h model.HealthState) []byte {

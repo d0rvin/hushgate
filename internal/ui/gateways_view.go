@@ -169,7 +169,7 @@ func (a *App) renderGatewayModal(c *mdui.Context, snap model.Snapshot, pal palet
 		}
 	}
 
-	mdui.Modal(c, &a.gwModalOpen, func() {
+	animatedModal(c, "gateway", &a.gwModalOpen, func() {
 		mdui.Column(c).Width(460).Padding(4).Gap(12).Children(func() {
 			title := a.tr("modal.gw_new")
 			if a.gwEditID != "" {
@@ -243,7 +243,7 @@ func (a *App) renderServerCmdModal(c *mdui.Context, pal palette) {
 		return
 	}
 	th := c.Theme()
-	mdui.Modal(c, &a.serverCmdOpen, func() {
+	animatedModal(c, "server-cmd", &a.serverCmdOpen, func() {
 		mdui.Column(c).Width(460).Padding(4).Gap(12).Children(func() {
 			mdui.Text(c, a.tr("modal.server_cmd")).FontSize(15).Bold().TextColor(th.Text)
 			mdui.Text(c, a.tr("modal.server_cmd_hint")).FontSize(12).TextColor(th.TextMuted)

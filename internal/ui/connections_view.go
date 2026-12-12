@@ -71,43 +71,55 @@ func (a *App) renderConnectionsView(c *mdui.Context, pal palette) {
 		}
 	}
 
-	// Empty State
-	if len(source) == 0 {
-		msg := a.tr("conns.empty_active")
-		if !isActiveView {
-			msg = a.tr("conns.empty_closed")
-		}
-		mdui.Box(c).FillWidth().Padding(36).Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
-			Shadow(0, 2, 8, 0, pal.cardShadow).Center().Children(func() {
-			mdui.Text(c, msg).FontSize(13).TextColor(th.TextMuted)
-		})
-		return
-	}
-	if len(rows) == 0 {
-		mdui.Box(c).FillWidth().Padding(28).Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
-			Shadow(0, 2, 8, 0, pal.cardShadow).Center().Children(func() {
-			mdui.Text(c, a.tr("conns.no_match")).FontSize(13).TextColor(th.TextMuted)
-		})
-		return
+	dir := a.connTabDir
+	if dir == 0 {
+		dir = 1
 	}
 
-	// 4. Elevated White Connections Table Card (Clash Verge style)
-	mdui.Column(c).FillWidth().Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
-		Shadow(0, 2, 8, 0, pal.cardShadow).Clip().Children(func() {
-		// Table Header
-		mdui.Row(c).FillWidth().Padding(9, 14).Gap(8).Background(pal.pillBg).AlignItems(mdui.Center).Children(func() {
-			mdui.Text(c, a.tr("conns.col_host")).FontSize(11.5).Bold().TextColor(th.TextMuted).Grow(1).MinWidth(0).NoWrap()
-			mdui.Text(c, a.tr("conns.col_down")).FontSize(11.5).Bold().TextColor(th.TextMuted).Width(70).TextAlign(mdui.End).NoWrap()
-			mdui.Text(c, a.tr("conns.col_up")).FontSize(11.5).Bold().TextColor(th.TextMuted).Width(70).TextAlign(mdui.End).NoWrap()
-			mdui.Text(c, a.tr("conns.col_chain")).FontSize(11.5).Bold().TextColor(th.TextMuted).Width(172).PaddingLeft(10).NoWrap()
-			mdui.Box(c).Width(26)
-		})
-
-		now := time.Now()
-		for idx, item := range rows {
-			mdui.Divider(c)
-			a.renderConnRow(c, pal, item, isActiveView, now, idx)
+	mdui.Column(c).Key(fmt.Sprintf("conn-panel-%d", a.connTabIdx)).FillWidth().
+		Transition(mdui.ElementTransition{
+			Duration: 150 * time.Millisecond,
+			Ease:     mdui.EaseOut,
+			Enter:    &mdui.Motion{X: 10 * dir, Opacity: 0},
+		}).Children(func() {
+		// Empty State
+		if len(source) == 0 {
+			msg := a.tr("conns.empty_active")
+			if !isActiveView {
+				msg = a.tr("conns.empty_closed")
+			}
+			mdui.Box(c).FillWidth().Padding(36).Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
+				Shadow(0, 2, 8, 0, pal.cardShadow).Center().Children(func() {
+				mdui.Text(c, msg).FontSize(13).TextColor(th.TextMuted)
+			})
+			return
 		}
+		if len(rows) == 0 {
+			mdui.Box(c).FillWidth().Padding(28).Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
+				Shadow(0, 2, 8, 0, pal.cardShadow).Center().Children(func() {
+				mdui.Text(c, a.tr("conns.no_match")).FontSize(13).TextColor(th.TextMuted)
+			})
+			return
+		}
+
+		// 4. Elevated White Connections Table Card (Clash Verge style)
+		mdui.Column(c).FillWidth().Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
+			Shadow(0, 2, 8, 0, pal.cardShadow).Clip().Children(func() {
+			// Table Header
+			mdui.Row(c).FillWidth().Padding(9, 14).Gap(8).Background(pal.pillBg).AlignItems(mdui.Center).Children(func() {
+				mdui.Text(c, a.tr("conns.col_host")).FontSize(11.5).Bold().TextColor(th.TextMuted).Grow(3).MinWidth(0).SingleLine()
+				mdui.Text(c, a.tr("conns.col_down")).FontSize(11.5).Bold().TextColor(th.TextMuted).Width(70).Shrink(0).TextAlign(mdui.End).NoWrap()
+				mdui.Text(c, a.tr("conns.col_up")).FontSize(11.5).Bold().TextColor(th.TextMuted).Width(70).Shrink(0).TextAlign(mdui.End).NoWrap()
+				mdui.Text(c, a.tr("conns.col_chain")).FontSize(11.5).Bold().TextColor(th.TextMuted).Grow(2).MinWidth(140).PaddingLeft(10).SingleLine()
+				mdui.Box(c).Width(26).Shrink(0)
+			})
+
+			now := time.Now()
+			for idx, item := range rows {
+				mdui.Divider(c)
+				a.renderConnRow(c, pal, item, isActiveView, now, idx)
+			}
+		})
 	})
 }
 
@@ -121,25 +133,35 @@ func (a *App) renderConnSubTabs(c *mdui.Context, pal palette, activeCount, close
 
 func (a *App) renderConnSubTabBtn(c *mdui.Context, idx int, label string, th *mdui.Theme) {
 	selected := a.connTabIdx == idx
-	bg := mdui.Color{}
 	fg := th.TextMuted
 	if selected {
-		bg = th.Accent
 		fg = mdui.Hex("#FFFFFF")
 	}
-	el := mdui.Box(c).Key(fmt.Sprintf("conn-tab-%d", idx)).Padding(5, 12).Radius(7).
-		Background(bg).Cursor(mdui.CursorPointer)
+	el := mdui.Box(c).Key(fmt.Sprintf("conn-tab-%d", idx)).Radius(7).Cursor(mdui.CursorPointer)
 	if !selected && el.Hovered() {
 		el.Background(th.Text.Alpha(0.05))
 		fg = th.Text
 	}
+	el.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
 	el.Children(func() {
-		txt := mdui.Text(c, label).FontSize(12).TextColor(fg).NoWrap()
 		if selected {
-			txt.Bold()
+			mdui.Box(c).Key(fmt.Sprintf("conn-seg-pill-%d", idx)).Absolute().Left(0).Top(0).Right(0).Bottom(0).Radius(7).
+				Background(th.Accent).PassThrough().ZIndex(0).
+				Transition(mdui.ElementTransition{Match: connSegMatch{}, Animation: &navPillSpring})
 		}
+		mdui.Box(c).Padding(5, 12).ZIndex(1).Children(func() {
+			txt := mdui.Text(c, label).FontSize(12).TextColor(fg).NoWrap()
+			if selected {
+				txt.Bold()
+			}
+		})
 	})
-	if el.Clicked() {
+	if el.Clicked() && a.connTabIdx != idx {
+		if idx > a.connTabIdx {
+			a.connTabDir = 1
+		} else {
+			a.connTabDir = -1
+		}
 		a.connTabIdx = idx
 	}
 }
@@ -197,18 +219,18 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 
 	row.Children(func() {
 		// Col 1: Remote Target + Protocol badge, and below it: [Process / LAN] Source → :LocalPort
-		hostCol := mdui.Column(c).Grow(1).MinWidth(0).Gap(4).Cursor(mdui.CursorPointer).Tooltip(tip).Children(func() {
-			mdui.Row(c).FillWidth().Gap(6).AlignItems(mdui.Center).Children(func() {
+		hostCol := mdui.Column(c).Grow(3).MinWidth(0).Gap(4).Clip().Cursor(mdui.CursorPointer).Tooltip(tip).Children(func() {
+			mdui.Row(c).FillWidth().MinWidth(0).Gap(6).AlignItems(mdui.Center).Children(func() {
 				softPill(c, protoLabel, protoBg, protoFg, mdui.Color{})
-				mdui.Text(c, item.RemoteAddr).FontSize(12.5).Bold().TextColor(th.Text).NoWrap()
+				mdui.Text(c, item.RemoteAddr).FontSize(12.5).Bold().TextColor(th.Text).Grow(1).MinWidth(0).SingleLine()
 			})
-			mdui.Row(c).FillWidth().Gap(6).AlignItems(mdui.Center).Children(func() {
+			mdui.Row(c).FillWidth().MinWidth(0).Gap(6).AlignItems(mdui.Center).Children(func() {
 				if originBadge != "" {
-					mdui.Box(c).Padding(1, 6).Radius(5).Background(pal.pillBg).Border(1, pal.pillBorder).Children(func() {
-						mdui.Text(c, originBadge).FontSize(10.5).TextColor(th.Text).NoWrap()
+					mdui.Box(c).MaxWidth(116).Shrink(1).MinWidth(0).Padding(1, 6).Radius(5).Background(pal.pillBg).Border(1, pal.pillBorder).Clip().Children(func() {
+						mdui.Text(c, originBadge).FontSize(10.5).TextColor(th.Text).SingleLine()
 					})
 				}
-				mdui.Text(c, routeText).FontSize(11).TextColor(th.TextMuted).NoWrap()
+				mdui.Text(c, routeText).FontSize(11).TextColor(th.TextMuted).Grow(1).MinWidth(0).SingleLine()
 			})
 		})
 		if hostCol.Clicked() {
@@ -216,7 +238,7 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 		}
 
 		// Col 2: Download bytes + live speed
-		mdui.Column(c).Width(70).Gap(2).AlignItems(mdui.End).Children(func() {
+		mdui.Column(c).Width(70).Shrink(0).Gap(2).AlignItems(mdui.End).Clip().Children(func() {
 			mdui.Text(c, formatBytes(item.DownloadBytes)).FontSize(12).TextColor(th.Text).NoWrap()
 			if isActive {
 				spdColor := th.TextMuted
@@ -228,7 +250,7 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 		})
 
 		// Col 3: Upload bytes + live speed
-		mdui.Column(c).Width(70).Gap(2).AlignItems(mdui.End).Children(func() {
+		mdui.Column(c).Width(70).Shrink(0).Gap(2).AlignItems(mdui.End).Clip().Children(func() {
 			mdui.Text(c, formatBytes(item.UploadBytes)).FontSize(12).TextColor(th.Text).NoWrap()
 			if isActive {
 				spdColor := th.TextMuted
@@ -240,26 +262,26 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 		})
 
 		// Col 4: Rule → Gateway + Live Duration OR Friendly Error / Close Time
-		mdui.Column(c).Width(172).MinWidth(0).PaddingLeft(10).Gap(3).Tooltip(chainTip).Children(func() {
-			mdui.Text(c, chain).FontSize(12).TextColor(th.Text).NoWrap()
+		mdui.Column(c).Grow(2).MinWidth(140).PaddingLeft(10).Gap(3).Clip().Tooltip(chainTip).Children(func() {
+			mdui.Text(c, chain).FontSize(12).TextColor(th.Text).FillWidth().SingleLine()
 			if item.Error != "" {
 				errMsg := a.friendlyNetError(item.Error)
-				mdui.Text(c, errMsg).FontSize(11).TextColor(th.Danger).Tooltip(errMsg).NoWrap()
+				mdui.Text(c, errMsg).FontSize(11).TextColor(th.Danger).Tooltip(errMsg).FillWidth().SingleLine()
 			} else if isActive {
 				dur := now.Sub(item.StartedAt)
-				mdui.Row(c).Gap(5).AlignItems(mdui.Center).Children(func() {
-					mdui.Box(c).Size(6, 6).Radius(3).Background(th.Success)
-					mdui.Text(c, a.tr("conns.connected_for")+" "+formatShortDuration(dur)).FontSize(11).TextColor(th.TextMuted).NoWrap()
+				mdui.Row(c).FillWidth().MinWidth(0).Gap(5).AlignItems(mdui.Center).Children(func() {
+					mdui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(th.Success)
+					mdui.Text(c, a.tr("conns.connected_for")+" "+formatShortDuration(dur)).FontSize(11).TextColor(th.TextMuted).Grow(1).MinWidth(0).SingleLine()
 				})
 			} else {
 				dur := item.ClosedAt.Sub(item.StartedAt)
 				mdui.Text(c, fmt.Sprintf("%s · %s", item.ClosedAt.Format("15:04:05"), formatShortDuration(dur))).
-					FontSize(11).TextColor(th.TextMuted).NoWrap()
+					FontSize(11).TextColor(th.TextMuted).FillWidth().SingleLine()
 			}
 		})
 
 		// Col 5: Close button (active) or Status indicator (closed)
-		mdui.Box(c).Width(26).Center().Children(func() {
+		mdui.Box(c).Width(26).Shrink(0).Center().Children(func() {
 			if isActive {
 				if iconBtn(c, fmt.Sprintf("cls-%d", item.ID), 24, a.icons.ActClose, a.tr("conns.close_one"), mdui.Color{}) {
 					a.engine.CloseConn(item.ID)

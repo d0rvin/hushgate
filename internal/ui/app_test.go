@@ -53,6 +53,11 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 		UploadSpeed:   20700,
 		Active: []model.ConnInfo{
 			{
+				ID: 104, Proto: model.ProtoTCP, GroupName: "集群转发", RuleName: "secpod-hb-bjdd", GatewayName: "10.224.1.16@开发机",
+				LocalPort: 16444, SourceAddr: "127.0.0.1:57857", Process: "Podman Desktop", RemoteAddr: "10.224.30.3:6443",
+				DownloadBytes: 2450, UploadBytes: 1520, DownloadSpeed: 0, UploadSpeed: 0, StartedAt: now.Add(-111 * time.Second),
+			},
+			{
 				ID: 103, Proto: model.ProtoTCP, GroupName: "数仓开发", RuleName: "Doris FE", GatewayName: "办公跳板机",
 				LocalPort: 19030, SourceAddr: "127.0.0.1:54312", Process: "datagrip64.exe", RemoteAddr: "doris-fe-prod.corp.internal:9030",
 				DownloadBytes: 6180, UploadBytes: 1250, DownloadSpeed: 64200, UploadSpeed: 18400, StartedAt: now.Add(-42 * time.Second),
@@ -84,14 +89,21 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 		},
 	}
 
-	// Test every tab in both Chinese and English with fixed 880x580 layout.
+	// Test every tab in both Chinese and English across min, default, and expanded window sizes.
+	sizes := [][2]int{
+		{mainWindowMinWidth, mainWindowMinHeight},
+		{mainWindowWidth, mainWindowHeight},
+		{1280, 800},
+	}
 	for _, lang := range []string{"zh", "en"} {
 		app.snap.Config.Settings.Language = lang
 		for _, tab := range []string{"groups", "gateways", "connections", "logs", "settings"} {
 			app.activeTab = tab
 			app.expandedGroups["grp-1"] = true
-			tester := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight)
-			tester.Frame()
+			for _, sz := range sizes {
+				tester := mdui.NewTester(app.viewMainWindow, sz[0], sz[1])
+				tester.Frame()
+			}
 		}
 	}
 
@@ -120,11 +132,19 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 			_ = f.Close()
 		}
 		app.connTabIdx = 0
-		popImg := mdui.Render(app.viewTrayPopover, popoverWidth, 260, 1.5)
-		if f, err := os.Create(filepath.Join(outDir, "popover.png")); err == nil {
-			_ = png.Encode(f, popImg)
+		app.popoverExpandedGroup = ""
+		popCollapsedImg := mdui.Render(app.viewTrayPopover, popoverWidth, popoverHeight, 1.5)
+		if f, err := os.Create(filepath.Join(outDir, "popover_collapsed.png")); err == nil {
+			_ = png.Encode(f, popCollapsedImg)
 			_ = f.Close()
 		}
+		app.popoverExpandedGroup = "grp-1"
+		popExpandedImg := mdui.Render(app.viewTrayPopover, popoverWidth, popoverHeight, 1.5)
+		if f, err := os.Create(filepath.Join(outDir, "popover_expanded.png")); err == nil {
+			_ = png.Encode(f, popExpandedImg)
+			_ = f.Close()
+		}
+		app.popoverExpandedGroup = ""
 
 		// Also render Rule Modal with live inline field validation errors!
 		app.activeTab = "groups"
@@ -175,14 +195,31 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 		t.Fatalf("expected port_bind_busy for unixBusy, got %q", got)
 	}
 
-	// Test Tray Popover view (populated + empty onboarding).
-	popTester := mdui.NewTester(app.viewTrayPopover, popoverWidth, popoverMaxHeight)
+	// Test Tray Popover view (default collapsed, expanded, and empty onboarding).
+	if app.popoverExpandedGroup != "" {
+		t.Fatalf("expected tray popover groups collapsed by default, got %q", app.popoverExpandedGroup)
+	}
+	popTester := mdui.NewTester(app.viewTrayPopover, popoverWidth, popoverHeight)
 	popTester.Frame()
+	app.togglePopoverGroupExpanded("grp-1")
+	if app.popoverExpandedGroup != "grp-1" {
+		t.Fatalf("expected tray popover grp-1 expanded, got %q", app.popoverExpandedGroup)
+	}
+	popTester.Frame()
+	app.togglePopoverGroupExpanded("grp-2")
+	if app.popoverExpandedGroup != "grp-2" {
+		t.Fatalf("expected tray popover expanding grp-2 to collapse grp-1, got %q", app.popoverExpandedGroup)
+	}
+	popTester.Frame()
+	app.togglePopoverGroupExpanded("grp-2")
+	if app.popoverExpandedGroup != "" {
+		t.Fatalf("expected toggling tray popover grp-2 again to collapse all, got %q", app.popoverExpandedGroup)
+	}
 
 	emptyEng := tunnel.NewEngine(model.DefaultConfig(), nil)
 	emptyApp := NewApp(emptyEng)
 	mdui.NewTester(emptyApp.viewMainWindow, mainWindowWidth, mainWindowHeight).Frame()
-	mdui.NewTester(emptyApp.viewTrayPopover, popoverWidth, popoverMinHeight).Frame()
+	mdui.NewTester(emptyApp.viewTrayPopover, popoverWidth, popoverHeight).Frame()
 
 	if outDir := os.Getenv("HUSHGATE_SNAPSHOT_DIR"); outDir != "" {
 		onbImg := mdui.Render(emptyApp.viewMainWindow, mainWindowWidth, mainWindowHeight, 1.5)
@@ -199,9 +236,50 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 		emptyApp.gwModalOpen = false
 	}
 
-	// Verify status PNG icons render non-empty.
+	// Verify status & macOS template PNG icons render non-empty.
 	icons := NewStatusIcons()
 	if len(icons.Active) == 0 || len(icons.Reconnecting) == 0 || len(icons.Standby) == 0 {
 		t.Fatalf("expected non-empty PNG status icons")
 	}
+	if len(icons.TemplateActive) == 0 || len(icons.TemplateReconnecting) == 0 || len(icons.TemplateStandby) == 0 {
+		t.Fatalf("expected non-empty PNG template tray icons")
+	}
+
+	// Verify single-open accordion expansion: expanding one group collapses all others.
+	clear(app.expandedGroups)
+	app.toggleGroupExpanded("grp-1")
+	if !app.expandedGroups["grp-1"] || app.expandedGroups["grp-2"] {
+		t.Fatalf("expected only grp-1 expanded, got %+v", app.expandedGroups)
+	}
+	app.toggleGroupExpanded("grp-2")
+	if app.expandedGroups["grp-1"] || !app.expandedGroups["grp-2"] {
+		t.Fatalf("expected expanding grp-2 to collapse grp-1, got %+v", app.expandedGroups)
+	}
+	app.toggleGroupExpanded("grp-2")
+	if app.expandedGroups["grp-1"] || app.expandedGroups["grp-2"] {
+		t.Fatalf("expected toggling grp-2 again to collapse all, got %+v", app.expandedGroups)
+	}
+
+	// Verify directional tab transitions & animated accordion/modal frame stepping.
+	animTester := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight)
+	app.setActiveTab("groups")
+	animTester.Frame()
+	app.setActiveTab("connections")
+	if _, dir := app.getActiveTabAndDir(); dir != 1 {
+		t.Fatalf("expected downward tab direction +1, got %v", dir)
+	}
+	animTester.Frame()
+	app.connTabIdx = 1
+	app.connTabDir = 1
+	animTester.Frame()
+	app.setActiveTab("gateways")
+	if _, dir := app.getActiveTabAndDir(); dir != -1 {
+		t.Fatalf("expected upward tab direction -1, got %v", dir)
+	}
+	animTester.Frame()
+	app.setActiveTab("groups")
+	app.toggleGroupExpanded("grp-1")
+	animTester.Frame()
+	app.toggleGroupExpanded("grp-2")
+	animTester.Frame()
 }
