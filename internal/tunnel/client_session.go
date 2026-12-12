@@ -71,6 +71,7 @@ type GatewaySession struct {
 	displayNameVal string
 	triggerCh      chan string
 	started        atomic.Bool
+	probing        atomic.Bool
 }
 
 func NewGatewaySession(cfg model.GatewayConfig, opts SessionOptions) (*GatewaySession, error) {
@@ -136,13 +137,87 @@ func (g *GatewaySession) Close() {
 }
 
 // TriggerReconnect immediately tears down any stale connection, resets backoff to 0,
-// and triggers an immediate reconnect attempt (called on OS wake / network change).
+// and triggers an immediate reconnect attempt (used for explicit manual reconnect).
 func (g *GatewaySession) TriggerReconnect(reason string) {
 	g.closeActiveConn()
 	select {
 	case g.triggerCh <- reason:
 	default:
 	}
+}
+
+// ProbeOrReconnect checks whether the active session is still responsive after an OS
+// sleep/wake or network-online event. If the session answers a fast Yamux Ping within
+// probeTimeout, it is kept intact without disrupting active forwarded streams. If no
+// session is active (e.g. sleeping in reconnect backoff) or the ping fails/times out,
+// the stale connection is torn down and an immediate reconnect is triggered.
+// Returns true if a reconnect/wake-up was triggered.
+func (g *GatewaySession) ProbeOrReconnect(reason string, probeTimeout time.Duration) bool {
+	if probeTimeout <= 0 {
+		probeTimeout = 2 * time.Second
+	}
+
+	g.mu.RLock()
+	sess := g.session
+	cancelConn := g.cancelConn
+	g.mu.RUnlock()
+
+	if sess == nil || sess.IsClosed() {
+		select {
+		case g.triggerCh <- reason:
+		default:
+		}
+		return true
+	}
+
+	// Coalesce concurrent probes on the same live session.
+	if !g.probing.CompareAndSwap(false, true) {
+		return false
+	}
+	defer g.probing.Store(false)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := sess.Ping()
+		errCh <- err
+	}()
+
+	timer := time.NewTimer(probeTimeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			// Healthy and responsive: keep the existing tunnel and all active streams alive.
+			return false
+		}
+	case <-timer.C:
+		// Ping timed out: likely a half-open / blackholed socket after sleep or route switch.
+	case <-sess.CloseChan():
+		// Session died while probing.
+	case <-g.ctx.Done():
+		return false
+	}
+
+	// Only tear down if sess is still the active session so we never clobber a newer one.
+	g.mu.RLock()
+	stillCurrent := g.session == sess
+	g.mu.RUnlock()
+	if !stillCurrent {
+		return false
+	}
+
+	// Cancel the underlying WebSocket context first so dead sockets don't block on a
+	// 5-second WebSocket close handshake inside sess.Close().
+	if cancelConn != nil {
+		cancelConn()
+	}
+	_ = sess.Close()
+	select {
+	case g.triggerCh <- reason:
+	default:
+	}
+	return true
 }
 
 // Status returns a snapshot of the current gateway runtime status.

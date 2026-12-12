@@ -131,7 +131,7 @@ func (e *Engine) Start() {
 	e.mu.Unlock()
 	e.notify()
 
-	// Cross-platform sleep/wake + network interface watchdog.
+	// Cross-platform sleep/wake clock-jump watchdog.
 	wd := &Watchdog{
 		SamplePeriod:  2 * time.Second,
 		JumpThreshold: 5 * time.Second,
@@ -171,21 +171,38 @@ func (e *Engine) Stop() {
 	e.wg.Wait()
 }
 
-// NotifyNetworkOrWake immediately forces all active gateways to drop stale pipes and reconnect.
-// Called by the built-in Watchdog and optionally by OS-native MyGo Power/Network callbacks.
+// NotifyNetworkOrWake probes all active gateways after an OS wake or network-online
+// notification: healthy sessions that answer a fast Ping are kept intact, while stale
+// or disconnected sessions immediately tear down / wake from backoff to reconnect.
+// Runs probes asynchronously so OS UI-thread callbacks never block.
 func (e *Engine) NotifyNetworkOrWake(reason string) {
+	if e.ctx.Err() != nil {
+		return
+	}
 	e.mu.Lock()
 	sessions := make([]*GatewaySession, 0, len(e.sessions))
 	for _, s := range e.sessions {
 		sessions = append(sessions, s)
 	}
-	e.appendLogLocked("warn", fmt.Sprintf("Network/wake change (%s), reconnecting...", reason))
 	e.mu.Unlock()
 
-	for _, s := range sessions {
-		s.TriggerReconnect(reason)
+	if len(sessions) == 0 {
+		return
 	}
-	e.notify()
+
+	var logOnce sync.Once
+	for _, s := range sessions {
+		go func(sess *GatewaySession) {
+			if sess.ProbeOrReconnect(reason, 2*time.Second) {
+				logOnce.Do(func() {
+					e.mu.Lock()
+					e.appendLogLocked("warn", fmt.Sprintf("Network/wake change (%s), reconnecting...", reason))
+					e.mu.Unlock()
+					e.notify()
+				})
+			}
+		}(s)
+	}
 }
 
 // Subscribe registers a callback invoked whenever Engine state changes.
