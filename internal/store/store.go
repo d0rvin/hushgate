@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,19 +18,24 @@ import (
 )
 
 const (
-	magicHeader = "HGV1"
-	secretName  = "hushgate-config-master-key"
-	configFile  = "config.hg"
-	fallbackKey = ".master.key"
+	magicHeader   = "HGV1"
+	secretName    = "hushgate-config-master-key"
+	configFile    = "config.hg"
+	masterKeyFile = ".master.key"
 )
 
-// KeyStore abstracts OS credential storage (e.g. mygo.Secrets).
+var errMasterKeyMissing = errors.New("master key not found")
+
+// KeyStore optionally abstracts OS credential storage (e.g. legacy keyring migration or tests).
 type KeyStore interface {
 	Get(key string) (string, error)
 	Set(key, value string) error
 }
 
 // Store persists AppConfig locally using AES-256-GCM encryption.
+// The 256-bit master key is stored in a user-private file (.master.key, 0600) inside
+// the per-OS user config directory so ad-hoc signed / self-built upgrades never lose
+// access to saved configuration or trigger OS keychain password prompts.
 type Store struct {
 	dir       string
 	keyStore  KeyStore
@@ -37,27 +43,39 @@ type Store struct {
 	cachedKey []byte
 }
 
+// DefaultDir returns the standard per-OS user configuration directory for HushGate:
+//   - macOS:   ~/Library/Application Support/HushGate
+//   - Windows: %AppData%\HushGate
+//   - Linux:   $XDG_CONFIG_HOME/HushGate (defaults to ~/.config/HushGate)
 func DefaultDir() string {
 	base, err := os.UserConfigDir()
-	if err != nil || base == "" {
+	if err != nil || strings.TrimSpace(base) == "" {
 		home, _ := os.UserHomeDir()
-		if home == "" {
+		if strings.TrimSpace(home) == "" {
 			return ".hushgate"
 		}
-		return filepath.Join(home, ".hushgate")
+		return filepath.Clean(filepath.Join(home, ".hushgate"))
 	}
-	return filepath.Join(base, "HushGate")
+	return filepath.Clean(filepath.Join(base, "HushGate"))
 }
 
 func New(dir string, ks KeyStore) *Store {
-	if dir == "" {
+	if strings.TrimSpace(dir) == "" {
 		dir = DefaultDir()
 	}
-	return &Store{dir: dir, keyStore: ks}
+	return &Store{dir: filepath.Clean(dir), keyStore: ks}
+}
+
+func (s *Store) Dir() string {
+	return s.dir
 }
 
 func (s *Store) Path() string {
 	return filepath.Join(s.dir, configFile)
+}
+
+func (s *Store) KeyPath() string {
+	return filepath.Join(s.dir, masterKeyFile)
 }
 
 func (s *Store) Load() (model.AppConfig, error) {
@@ -69,9 +87,12 @@ func (s *Store) Load() (model.AppConfig, error) {
 		return model.AppConfig{}, fmt.Errorf("read config: %w", err)
 	}
 
-	key, err := s.loadOrCreateMasterKey()
+	// Read-only key lookup: Load must NEVER generate or overwrite a master key
+	// when an encrypted config already exists on disk.
+	key, err := s.loadMasterKey()
 	if err != nil {
-		return model.AppConfig{}, err
+		s.backupCorrupt(raw)
+		return model.AppConfig{}, fmt.Errorf("load master key: %w", err)
 	}
 
 	plain, err := decrypt(key, raw)
@@ -119,18 +140,7 @@ func (s *Store) Save(cfg model.AppConfig) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.Path() + ".tmp"
-	if err := os.WriteFile(tmp, ciphertext, 0o600); err != nil {
-		return fmt.Errorf("write tmp config: %w", err)
-	}
-	var renameErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if renameErr = os.Rename(tmp, s.Path()); renameErr == nil {
-			return nil
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	return renameErr
+	return writeFileAtomic(s.Path(), ciphertext, 0o600)
 }
 
 func (s *Store) backupCorrupt(raw []byte) {
@@ -140,53 +150,104 @@ func (s *Store) backupCorrupt(raw []byte) {
 	}
 }
 
-func (s *Store) loadOrCreateMasterKey() ([]byte, error) {
+// loadMasterKey reads an existing 32-byte AES master key without mutating or creating any key.
+func (s *Store) loadMasterKey() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.loadMasterKeyLocked()
+}
+
+func (s *Store) loadMasterKeyLocked() ([]byte, error) {
 	if len(s.cachedKey) == 32 {
 		return s.cachedKey, nil
 	}
 
-	// 1. Try OS native secret store first (mygo.Secrets).
-	if s.keyStore != nil {
-		if encoded, err := s.keyStore.Get(secretName); err == nil && encoded != "" {
-			if key, decErr := base64.RawStdEncoding.DecodeString(encoded); decErr == nil && len(key) == 32 {
-				s.cachedKey = key
-				return key, nil
-			}
-		}
-	}
-
-	// 2. Fallback to restricted local key file if OS keyring is unavailable.
-	keyPath := filepath.Join(s.dir, fallbackKey)
+	// 1. Prefer user-private local key file (.master.key, 0600) inside the OS config dir.
+	keyPath := s.KeyPath()
 	if raw, err := os.ReadFile(keyPath); err == nil {
-		if key, decErr := base64.RawStdEncoding.DecodeString(string(raw)); decErr == nil && len(key) == 32 {
+		encoded := strings.TrimSpace(string(raw))
+		if key, decErr := base64.RawStdEncoding.DecodeString(encoded); decErr == nil && len(key) == 32 {
 			s.cachedKey = key
 			return key, nil
 		}
 	}
 
-	// 3. First run: generate a fresh 32-byte AES-256 master key.
-	key := make([]byte, 32)
+	// 2. Optional legacy KeyStore fallback (e.g. upgrading from an earlier OS keyring build or tests).
+	if s.keyStore != nil {
+		encoded, err := s.keyStore.Get(secretName)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, errMasterKeyMissing
+			}
+			return nil, fmt.Errorf("key store get: %w", err)
+		}
+		encoded = strings.TrimSpace(encoded)
+		if key, decErr := base64.RawStdEncoding.DecodeString(encoded); decErr == nil && len(key) == 32 {
+			// Best-effort migration into local .master.key so future runs don't depend on OS keyring.
+			if mkErr := os.MkdirAll(s.dir, 0o700); mkErr == nil {
+				_ = writeFileAtomic(keyPath, []byte(encoded), 0o600)
+			}
+			s.cachedKey = key
+			return key, nil
+		}
+	}
+
+	return nil, errMasterKeyMissing
+}
+
+func (s *Store) loadOrCreateMasterKey() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key, err := s.loadMasterKeyLocked()
+	if err == nil {
+		return key, nil
+	}
+	if !errors.Is(err, errMasterKeyMissing) {
+		return nil, err
+	}
+
+	// If an unreadable config.hg already exists before creating a fresh key, preserve a backup first.
+	if raw, readErr := os.ReadFile(s.Path()); readErr == nil && len(raw) > 0 {
+		s.backupCorrupt(raw)
+	}
+
+	// First run: generate a fresh 32-byte AES-256 master key and persist it locally (0600).
+	key = make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate master key: %w", err)
 	}
 	encoded := base64.RawStdEncoding.EncodeToString(key)
 
-	if s.keyStore != nil {
-		if err := s.keyStore.Set(secretName, encoded); err == nil {
-			s.cachedKey = key
-			return key, nil
-		}
-	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create config dir: %w", err)
 	}
-	if err := os.WriteFile(keyPath, []byte(encoded), 0o600); err != nil {
-		return nil, fmt.Errorf("save fallback key: %w", err)
+	if err := writeFileAtomic(s.KeyPath(), []byte(encoded), 0o600); err != nil {
+		return nil, fmt.Errorf("save master key: %w", err)
+	}
+	if s.keyStore != nil {
+		_ = s.keyStore.Set(secretName, encoded)
 	}
 	s.cachedKey = key
 	return key, nil
+}
+
+// writeFileAtomic writes data to a temporary sibling file and renames it into place,
+// retrying briefly to tolerate transient antivirus/indexer locks on Windows.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return fmt.Errorf("write tmp %s: %w", filepath.Base(path), err)
+	}
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 func encrypt(key, plain []byte) ([]byte, error) {
