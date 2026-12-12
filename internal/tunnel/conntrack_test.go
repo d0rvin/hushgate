@@ -106,7 +106,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 		if c.GroupName != "Data Dev" || c.GatewayName != "Office GW" || c.RuleName != "Echo Dual" {
 			t.Fatalf("unexpected conn metadata: %+v", c)
 		}
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			if c.Process == "" || (selfExe != "" && !strings.EqualFold(c.Process, selfExe)) {
 				t.Fatalf("expected resolved local process %q for %s conn, got %q", selfExe, c.Proto, c.Process)
 			}
@@ -146,7 +146,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 		_, _ = udp6.Read(ubuf)
 
 		time.Sleep(40 * time.Millisecond)
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			var gotV6TCP, gotV6UDP bool
 			for _, c := range eng.ConnSnapshot().Active {
 				if strings.HasPrefix(c.SourceAddr, "[::1]:") {
