@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d0rvin/hushgate/internal/cert"
 	"github.com/d0rvin/hushgate/internal/model"
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
 	"github.com/d0rvin/hushgate/internal/tunnel"
 )
@@ -24,20 +24,21 @@ func requireIPv6Loopback(t *testing.T) {
 	_ = ln.Close()
 }
 
-// TestIPv6PairingURIAndGateway verifies IPv6 bracketed Pairing URIs (both raw and
-// percent-encoded) and full WSS+Yamux connectivity over an IPv6-only gateway socket.
-func TestIPv6PairingURIAndGateway(t *testing.T) {
+// TestIPv6PairingCodeAndGateway verifies IPv6 bracketed gateway addresses (both raw and
+// percent-encoded), host-independent hg_ pairing codes, and full WS+Noise+Yamux connectivity
+// over an IPv6-only gateway socket.
+func TestIPv6PairingCodeAndGateway(t *testing.T) {
 	requireIPv6Loopback(t)
 
-	id, tlsCert, err := cert.Generate()
+	id, err := noise.Generate()
 	if err != nil {
-		t.Fatalf("cert.Generate: %v", err)
+		t.Fatalf("noise.Generate: %v", err)
 	}
 	srv := tunnel.NewServer(tunnel.ServerConfig{
 		ListenAddr: "[::1]:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  5 * time.Second,
 	})
 	boundAddr, err := srv.Start()
@@ -50,35 +51,36 @@ func TestIPv6PairingURIAndGateway(t *testing.T) {
 		_ = srv.Shutdown(ctx)
 	})
 
-	uri := protocol.FormatPairingURI(protocol.PairingInfo{
-		Endpoint:    boundAddr.String(),
-		Path:        "/ws",
-		Fingerprint: id.Fingerprint,
-		Token:       id.Token,
+	code := protocol.FormatPairingCode(protocol.PairingInfo{
+		Path:      "/ws",
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
 	})
-	parsed, err := protocol.ParsePairingURI(uri)
+	parsed, err := protocol.ParsePairingCode(code)
 	if err != nil {
-		t.Fatalf("ParsePairingURI(%q): %v", uri, err)
+		t.Fatalf("ParsePairingCode(%q): %v", code, err)
 	}
-	if parsed.Endpoint != boundAddr.String() {
-		t.Fatalf("endpoint mismatch: got %q want %q", parsed.Endpoint, boundAddr.String())
+	endpoint, pathOv, err := protocol.ParseGatewayAddress(boundAddr.String())
+	if err != nil || endpoint != boundAddr.String() || pathOv != "" {
+		t.Fatalf("ParseGatewayAddress(%q): ep=%q pathOv=%q err=%v", boundAddr.String(), endpoint, pathOv, err)
 	}
 
 	// Also accept percent-encoded brackets from chat/browser copy-paste.
-	encoded := strings.ReplaceAll(strings.ReplaceAll(uri, "[", "%5B"), "]", "%5D")
-	parsedEnc, err := protocol.ParsePairingURI(encoded)
-	if err != nil || parsedEnc.Endpoint != boundAddr.String() {
-		t.Fatalf("ParsePairingURI(percent-encoded): got %+v err=%v", parsedEnc, err)
+	encodedAddr := strings.ReplaceAll(strings.ReplaceAll(boundAddr.String(), "[", "%5B"), "]", "%5D")
+	endpointEnc, _, err := protocol.ParseGatewayAddress(encodedAddr)
+	if err != nil || endpointEnc != boundAddr.String() {
+		t.Fatalf("ParseGatewayAddress(percent-encoded): got %q err=%v", endpointEnc, err)
 	}
 
-	// Connect client GatewaySession over IPv6 WSS.
+	// Connect client GatewaySession over IPv6 WS+Noise.
 	sess, err := tunnel.NewGatewaySession(model.GatewayConfig{
-		ID:          "gw-v6",
-		Name:        "IPv6 GW",
-		Endpoint:    parsed.Endpoint,
-		Path:        parsed.Path,
-		Fingerprint: parsed.Fingerprint,
-		Token:       parsed.Token,
+		ID:        "gw-v6",
+		Name:      "IPv6 GW",
+		TLS:       false,
+		Endpoint:  endpoint,
+		Path:      protocol.ResolvePairingPath(parsed.Path, pathOv),
+		PublicKey: parsed.PublicKey,
+		Token:     parsed.Token,
 	}, tunnel.SessionOptions{
 		KeepAlive:      5 * time.Second,
 		MinBackoff:     50 * time.Millisecond,
@@ -99,7 +101,7 @@ func TestIPv6PairingURIAndGateway(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen tcp6 target: %v", err)
 	}
-	defer v6Target.Close()
+	defer func() { _ = v6Target.Close() }()
 	go func() {
 		for {
 			c, err := v6Target.Accept()
@@ -122,16 +124,16 @@ func TestIPv6PairingURIAndGateway(t *testing.T) {
 func TestDualStackEndToEndAllProtocolsAndCrossStack(t *testing.T) {
 	requireIPv6Loopback(t)
 
-	// Start WSS relay server on dual-stack ":0" (same default pattern as cmd/server --listen :8443).
-	id, tlsCert, err := cert.Generate()
+	// Start WS+Noise relay server on dual-stack ":0" (same default pattern as cmd/server --listen :8443).
+	id, err := noise.Generate()
 	if err != nil {
-		t.Fatalf("cert.Generate: %v", err)
+		t.Fatalf("noise.Generate: %v", err)
 	}
 	srv := tunnel.NewServer(tunnel.ServerConfig{
 		ListenAddr: ":0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  5 * time.Second,
 	})
 	boundSrv, err := srv.Start()
@@ -154,12 +156,13 @@ func TestDualStackEndToEndAllProtocolsAndCrossStack(t *testing.T) {
 
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID:          "gw-ds",
-		Name:        "DualStack GW",
-		Endpoint:    fmt.Sprintf("[::1]:%d", srvPort), // connect to dual-stack server via IPv6!
-		Path:        "/ws",
-		Fingerprint: id.Fingerprint,
-		Token:       id.Token,
+		ID:        "gw-ds",
+		Name:      "DualStack GW",
+		TLS:       false,
+		Endpoint:  fmt.Sprintf("[::1]:%d", srvPort), // connect to dual-stack server via IPv6!
+		Path:      "/ws",
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID:        "grp-ds",
@@ -232,7 +235,7 @@ func TestDualStackHostnameFallbackAndIPv6ACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen tcp4: %v", err)
 	}
-	defer v4Only.Close()
+	defer func() { _ = v4Only.Close() }()
 	go echoTCPAcceptLoop(v4Only)
 	v4Port := v4Only.Addr().(*net.TCPAddr).Port
 
@@ -240,7 +243,7 @@ func TestDualStackHostnameFallbackAndIPv6ACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener localhost->v4: %v", err)
 	}
-	defer ln1.Close()
+	defer func() { _ = ln1.Close() }()
 	verifyTCPEcho(t, "tcp4", ln1.Addr(), "hostname-fallback-v4")
 	if _, err := sess.ProbeTarget(context.Background(), model.ProtoTCP, fmt.Sprintf("localhost:%d", v4Port)); err != nil {
 		t.Fatalf("ProbeTarget localhost->v4-only failed: %v", err)
@@ -251,7 +254,7 @@ func TestDualStackHostnameFallbackAndIPv6ACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen tcp6: %v", err)
 	}
-	defer v6Only.Close()
+	defer func() { _ = v6Only.Close() }()
 	go echoTCPAcceptLoop(v6Only)
 	v6Port := v6Only.Addr().(*net.TCPAddr).Port
 
@@ -259,7 +262,7 @@ func TestDualStackHostnameFallbackAndIPv6ACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener localhost->v6: %v", err)
 	}
-	defer ln2.Close()
+	defer func() { _ = ln2.Close() }()
 	verifyTCPEcho(t, "tcp6", ln2.Addr(), "hostname-fallback-v6")
 	if _, err := sess.ProbeTarget(context.Background(), model.ProtoTCP, fmt.Sprintf("localhost:%d", v6Port)); err != nil {
 		t.Fatalf("ProbeTarget localhost->v6-only failed: %v", err)
@@ -330,7 +333,7 @@ func echoTCPAcceptLoop(ln net.Listener) {
 			return
 		}
 		go func(conn net.Conn) {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_, _ = io.Copy(conn, conn)
 		}(c)
 	}
@@ -375,7 +378,7 @@ func verifyTCPEcho(t *testing.T, network, addr, payload string) {
 	if err != nil {
 		t.Fatalf("dial %s %s (%s): %v", network, addr, payload, err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := c.Write([]byte(payload)); err != nil {
 		t.Fatalf("write %s %s: %v", network, addr, err)
@@ -393,7 +396,7 @@ func verifyUDPEcho(t *testing.T, network, addr, payload string) {
 	if err != nil {
 		t.Fatalf("dial %s %s (%s): %v", network, addr, payload, err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if _, err := c.Write([]byte(payload)); err != nil {
 		t.Fatalf("write %s %s: %v", network, addr, err)
 	}

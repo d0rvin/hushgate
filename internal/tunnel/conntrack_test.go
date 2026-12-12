@@ -33,8 +33,8 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID: "gw-ct", Name: "Office GW", Endpoint: srvAddr, Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-ct", Name: "Office GW", TLS: false, Endpoint: srvAddr, Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID: "grp-ct", Name: "Data Dev", GatewayID: "gw-ct", Enabled: true,
@@ -61,7 +61,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial tcp: %v", err)
 	}
-	defer tcpConn.Close()
+	defer func() { _ = tcpConn.Close() }()
 
 	payload := "hello-conntrack-tcp-bytes"
 	if _, err := tcpConn.Write([]byte(payload)); err != nil {
@@ -78,7 +78,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial udp: %v", err)
 	}
-	defer udpConn.Close()
+	defer func() { _ = udpConn.Close() }()
 	udpPayload := "hello-conntrack-udp"
 	_, _ = udpConn.Write([]byte(udpPayload))
 	ubuf := make([]byte, 128)
@@ -130,7 +130,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial tcp6: %v", err)
 		}
-		defer tcp6.Close()
+		defer func() { _ = tcp6.Close() }()
 		_, _ = tcp6.Write([]byte("v6proc"))
 		v6Rx := make([]byte, 6)
 		_ = tcp6.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -140,7 +140,7 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial udp6: %v", err)
 		}
-		defer udp6.Close()
+		defer func() { _ = udp6.Close() }()
 		_, _ = udp6.Write([]byte("v6udp"))
 		_ = udp6.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, _ = udp6.Read(ubuf)

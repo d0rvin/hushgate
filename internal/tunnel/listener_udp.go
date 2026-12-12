@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -224,9 +223,7 @@ func (l *UDPListener) outboundReadLoop(stream *yamux.Stream) {
 	for {
 		peerID, n, err := protocol.ReadUDPFrame(stream, readBuf)
 		if err != nil {
-			if !errors.Is(err, io.EOF) && l.ctx.Err() == nil {
-				// Stream broke (e.g. WSS reconnect); clearStream lets next datagram open a new one.
-			}
+			// Stream broke (e.g. WS reconnect); clearStream lets next datagram open a new one.
 			return
 		}
 		// Only return packets to locally observed, non-expired peers (anti-reflection).

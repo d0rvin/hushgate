@@ -107,7 +107,7 @@ func (l *TCPListener) acceptLoop() {
 }
 
 func (l *TCPListener) handleConn(local *net.TCPConn) {
-	defer local.Close()
+	defer func() { _ = local.Close() }()
 
 	var handle *ConnHandle
 	dialCtx, cancelDial := context.WithCancel(l.ctx)
@@ -157,7 +157,7 @@ func (l *TCPListener) handleConn(local *net.TCPConn) {
 		}
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	if handle != nil {
 		handle.SetCloser(func() {

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d0rvin/hushgate/internal/cert"
 	"github.com/d0rvin/hushgate/internal/model"
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/tunnel"
 )
 
@@ -20,15 +20,15 @@ import (
 // across >15 Yamux keepalive cycles with multi-second idle gaps (simulating an idle
 // Doris/MySQL connection pool), confirming zero drops, zero spurious reconnects, and exact data.
 func TestLongLivedTCPIdleAndPeriodicQueries(t *testing.T) {
-	id, tlsCert, err := cert.Generate()
+	id, err := noise.Generate()
 	if err != nil {
-		t.Fatalf("cert.Generate: %v", err)
+		t.Fatalf("noise.Generate: %v", err)
 	}
 	srv := tunnel.NewServer(tunnel.ServerConfig{
 		ListenAddr: "127.0.0.1:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  1 * time.Second,
 	})
 	srvAddr, err := srv.Start()
@@ -43,8 +43,8 @@ func TestLongLivedTCPIdleAndPeriodicQueries(t *testing.T) {
 
 	var connectCount atomic.Int32
 	sess, err := tunnel.NewGatewaySession(model.GatewayConfig{
-		ID: "gw-long", Name: "Long GW", Endpoint: srvAddr.String(), Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-long", Name: "Long GW", TLS: false, Endpoint: srvAddr.String(), Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}, tunnel.SessionOptions{
 		KeepAlive:      1 * time.Second,
 		MinBackoff:     100 * time.Millisecond,
@@ -70,14 +70,14 @@ func TestLongLivedTCPIdleAndPeriodicQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen target: %v", err)
 	}
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 
 	go func() {
 		c, err := targetLn.Accept()
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		buf := make([]byte, 4096)
 		for {
 			n, err := c.Read(buf)
@@ -94,14 +94,14 @@ func TestLongLivedTCPIdleAndPeriodicQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	// Hold ONE single TCP connection open across 3 long idle gaps (total ~12s = 12 keepalive cycles).
 	conn, err := net.DialTimeout("tcp", tcpLn.Addr(), 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial local: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	for round := 1; round <= 4; round++ {
 		if round > 1 {
@@ -222,15 +222,15 @@ func (p *blackholeProxy) relay(src, dst net.Conn) {
 // 2. Server detects orphaned peer via server-side Yamux keepalive and closes backend conn (no leak).
 // 3. Once blackhole lifts, client auto-reconnects and resumes forwarding on the SAME local port.
 func TestSilentBlackholeFirewallDropRecovery(t *testing.T) {
-	id, tlsCert, err := cert.Generate()
+	id, err := noise.Generate()
 	if err != nil {
-		t.Fatalf("cert.Generate: %v", err)
+		t.Fatalf("noise.Generate: %v", err)
 	}
 	srv := tunnel.NewServer(tunnel.ServerConfig{
 		ListenAddr: "127.0.0.1:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  1 * time.Second,
 	})
 	srvAddr, err := srv.Start()
@@ -247,7 +247,7 @@ func TestSilentBlackholeFirewallDropRecovery(t *testing.T) {
 
 	// Backend TCP server tracks when an open long-lived backend connection gets cleaned up!
 	targetLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	backendClosedCh := make(chan struct{}, 4)
 	go func() {
 		for {
@@ -270,8 +270,8 @@ func TestSilentBlackholeFirewallDropRecovery(t *testing.T) {
 
 	droppedCh := make(chan struct{}, 4)
 	sess, err := tunnel.NewGatewaySession(model.GatewayConfig{
-		ID: "gw-bh", Name: "Blackhole GW", Endpoint: proxy.Addr(), Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-bh", Name: "Blackhole GW", TLS: false, Endpoint: proxy.Addr(), Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}, tunnel.SessionOptions{
 		KeepAlive:        1 * time.Second,
 		HandshakeTimeout: 2 * time.Second,
@@ -301,14 +301,14 @@ func TestSilentBlackholeFirewallDropRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	// Open a persistent TCP connection before blackhole.
 	preConn, err := net.DialTimeout("tcp", tcpLn.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("pre-blackhole dial: %v", err)
 	}
-	defer preConn.Close()
+	defer func() { _ = preConn.Close() }()
 	_, _ = preConn.Write([]byte("ping"))
 	buf := make([]byte, 4)
 	if _, err := io.ReadFull(preConn, buf); err != nil || string(buf) != "ping" {
@@ -367,7 +367,7 @@ func TestLongLivedUDPSparseKeepalive(t *testing.T) {
 	sess := startConnectedGateway(t, srvAddr, id)
 
 	remoteUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	defer remoteUDP.Close()
+	defer func() { _ = remoteUDP.Close() }()
 	go func() {
 		b := make([]byte, 2048)
 		for {
@@ -389,10 +389,10 @@ func TestLongLivedUDPSparseKeepalive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartUDPListener: %v", err)
 	}
-	defer udpLn.Close()
+	defer func() { _ = udpLn.Close() }()
 
 	c, _ := net.Dial("udp", udpLn.Addr())
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	buf := make([]byte, 256)
 
 	var firstPortPrefix string
@@ -424,7 +424,7 @@ func TestLongLivedUDPSparseKeepalive(t *testing.T) {
 // dataDir keeps the Pairing URI identical and clients auto-reconnect cleanly without intervention.
 func TestServerHardRestartAutoRecovery(t *testing.T) {
 	dataDir := t.TempDir()
-	id1, cert1, err := cert.LoadOrGenerate(dataDir, false)
+	id1, err := noise.LoadOrGenerate(dataDir, false)
 	if err != nil {
 		t.Fatalf("LoadOrGenerate 1: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestServerHardRestartAutoRecovery(t *testing.T) {
 	_ = tmpLn.Close()
 
 	srv1 := tunnel.NewServer(tunnel.ServerConfig{
-		ListenAddr: fixedAddr, Path: "/ws", Token: id1.Token, TLSCert: cert1, KeepAlive: 1 * time.Second,
+		ListenAddr: fixedAddr, Path: "/ws", Token: id1.Token, NoiseKey: id1.PrivateKey, KeepAlive: 1 * time.Second,
 	})
 	if _, err := srv1.Start(); err != nil {
 		t.Fatalf("srv1.Start: %v", err)
@@ -444,7 +444,7 @@ func TestServerHardRestartAutoRecovery(t *testing.T) {
 	sess := startConnectedGateway(t, fixedAddr, id1)
 
 	targetLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go func() {
 		for {
 			c, err := targetLn.Accept()
@@ -452,7 +452,7 @@ func TestServerHardRestartAutoRecovery(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
@@ -462,7 +462,7 @@ func TestServerHardRestartAutoRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	// Shut down server #1 completely.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -470,13 +470,13 @@ func TestServerHardRestartAutoRecovery(t *testing.T) {
 	cancel()
 	time.Sleep(200 * time.Millisecond)
 
-	// Start server #2 reloading the exact same dataDir (persistent cert + token!).
-	id2, cert2, err := cert.LoadOrGenerate(dataDir, false)
+	// Start server #2 reloading the exact same dataDir (persistent Noise key + token!).
+	id2, err := noise.LoadOrGenerate(dataDir, false)
 	if err != nil {
 		t.Fatalf("LoadOrGenerate 2: %v", err)
 	}
 	srv2 := tunnel.NewServer(tunnel.ServerConfig{
-		ListenAddr: fixedAddr, Path: "/ws", Token: id2.Token, TLSCert: cert2, KeepAlive: 1 * time.Second,
+		ListenAddr: fixedAddr, Path: "/ws", Token: id2.Token, NoiseKey: id2.PrivateKey, KeepAlive: 1 * time.Second,
 	})
 	if _, err := srv2.Start(); err != nil {
 		t.Fatalf("srv2.Start: %v", err)

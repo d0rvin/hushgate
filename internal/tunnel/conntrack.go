@@ -189,7 +189,6 @@ func (t *ConnTracker) finishHandle(h *ConnHandle, errMsg string) {
 		DownloadBytes: h.downBytes.Load(),
 		StartedAt:     h.startedAt,
 		ClosedAt:      now,
-		Closed:        true,
 		Error:         errMsg,
 	}
 	delete(t.active, h.id)

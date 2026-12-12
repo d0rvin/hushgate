@@ -2,47 +2,403 @@ package protocol_test
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
 )
 
-func TestPairingURIRoundTripAndValidation(t *testing.T) {
-	fp := "sha256:" + strings.Repeat("a1", 32)
-	cases := []protocol.PairingInfo{
-		{Endpoint: "jump.corp.internal:8443", Path: "/ws", Fingerprint: fp, Token: "hgt_tok123"},
-		{Endpoint: "[::1]:8443", Path: "/custom/ws", Fingerprint: fp, Token: "hgt_v6tok"},
-		{Endpoint: "10.0.0.1:9000", Path: "", Fingerprint: fp, Token: "hgt_defaultpath"},
+func testNoiseIdentity(t *testing.T) (pk, tk string) {
+	t.Helper()
+	id, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate: %v", err)
+	}
+	return id.PublicKey, id.Token
+}
+
+func isURLSafeTokenChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' || c == '_'
+}
+
+func TestSubprotocolV2(t *testing.T) {
+	if protocol.Subprotocol != "hushgate.v2" {
+		t.Fatalf("Subprotocol = %q, want hushgate.v2", protocol.Subprotocol)
+	}
+}
+
+func TestPairingCodeRoundTrip(t *testing.T) {
+	pk, tk := testNoiseIdentity(t)
+
+	cases := []struct {
+		name     string
+		in       protocol.PairingInfo
+		wantPath string
+	}{
+		{
+			name:     "default ws path",
+			in:       protocol.PairingInfo{Path: "/ws", PublicKey: pk, Token: tk},
+			wantPath: "/ws",
+		},
+		{
+			name:     "empty path defaults to /ws",
+			in:       protocol.PairingInfo{Path: "", PublicKey: pk, Token: tk},
+			wantPath: "/ws",
+		},
+		{
+			name:     "custom random path preserved",
+			in:       protocol.PairingInfo{Path: "/ws-9f3a", PublicKey: pk, Token: tk},
+			wantPath: "/ws-9f3a",
+		},
+		{
+			name:     "nested custom path preserved",
+			in:       protocol.PairingInfo{Path: "/custom/ws", PublicKey: pk, Token: tk},
+			wantPath: "/custom/ws",
+		},
+		{
+			name:     "path without leading slash normalized",
+			in:       protocol.PairingInfo{Path: "ws-edge", PublicKey: pk, Token: tk},
+			wantPath: "/ws-edge",
+		},
+		{
+			name:     "root path preserved",
+			in:       protocol.PairingInfo{Path: "/", PublicKey: pk, Token: tk},
+			wantPath: "/",
+		},
 	}
 
+	var defaultCode, customCode string
 	for _, tc := range cases {
-		uri := protocol.FormatPairingURI(tc)
-		got, err := protocol.ParsePairingURI(uri)
+		t.Run(tc.name, func(t *testing.T) {
+			code := protocol.FormatPairingCode(tc.in)
+			if !strings.HasPrefix(code, protocol.PairingCodePrefix) {
+				t.Fatalf("FormatPairingCode = %q, want %q prefix", code, protocol.PairingCodePrefix)
+			}
+			for i := 0; i < len(code); i++ {
+				if !isURLSafeTokenChar(code[i]) {
+					t.Fatalf("FormatPairingCode contains non-token byte %q at %d in %q", code[i], i, code)
+				}
+			}
+			got, err := protocol.ParsePairingCode(code)
+			if err != nil {
+				t.Fatalf("ParsePairingCode(%q): %v", code, err)
+			}
+			if got.Path != tc.wantPath || got.PublicKey != pk || got.Token != tk {
+				t.Fatalf("mismatch: got %+v want path=%q pk=%q tk=%q", got, tc.wantPath, pk, tk)
+			}
+			if tc.name == "default ws path" {
+				defaultCode = code
+			}
+			if tc.name == "custom random path preserved" {
+				customCode = code
+			}
+		})
+	}
+
+	// Default "/ws" omits path bytes so it is strictly shorter than a custom path.
+	if len(defaultCode) >= len(customCode) {
+		t.Fatalf("expected default /ws pairing code (%d chars) to be shorter than custom path (%d chars)", len(defaultCode), len(customCode))
+	}
+
+	// Terminal line-wrapped copy-paste with whitespace/newlines must decode identically.
+	wrapped := "  " + defaultCode[:40] + "\r\n" + defaultCode[40:90] + "\n  " + defaultCode[90:] + "  "
+	got, err := protocol.ParsePairingCode(wrapped)
+	if err != nil {
+		t.Fatalf("ParsePairingCode(wrapped): %v", err)
+	}
+	if got.Path != "/ws" || got.PublicKey != pk || got.Token != tk {
+		t.Fatalf("wrapped parse mismatch: %+v", got)
+	}
+
+	// FormatPairingCode returns "" for invalid inputs.
+	if s := protocol.FormatPairingCode(protocol.PairingInfo{PublicKey: "not-a-key", Token: tk}); s != "" {
+		t.Fatalf("expected empty code for invalid pubkey, got %q", s)
+	}
+	if s := protocol.FormatPairingCode(protocol.PairingInfo{PublicKey: pk, Token: ""}); s != "" {
+		t.Fatalf("expected empty code for empty token, got %q", s)
+	}
+	if s := protocol.FormatPairingCode(protocol.PairingInfo{PublicKey: pk, Token: tk, Path: "/bad?q=1"}); s != "" {
+		t.Fatalf("expected empty code for invalid path, got %q", s)
+	}
+}
+
+func TestParsePairingCodeLegacyV1Detection(t *testing.T) {
+	fp := "sha256:" + strings.Repeat("a1", 32)
+	legacyURIs := []string{
+		"hg://wss/1.2.3.4:8443/ws?fp=" + fp + "&tk=hgt_old",
+		"hg://WSS/jump.corp.internal:8443/ws?fp=" + fp + "&tk=hgt_old",
+		"hg://wss/[2001:db8::1]:8443/ws?fp=" + fp + "&tk=hgt_old",
+		"hg://1.2.3.4:8443/ws?fp=" + fp + "&tk=hgt_old",
+		"  HG://wss/10.0.0.1:8443/ws?fp=" + fp + "&tk=hgt_old  ",
+	}
+	for _, raw := range legacyURIs {
+		_, err := protocol.ParsePairingCode(raw)
+		if !errors.Is(err, protocol.ErrLegacyV1PairingURI) {
+			t.Fatalf("ParsePairingCode(%q) err = %v, want ErrLegacyV1PairingURI", raw, err)
+		}
+	}
+}
+
+func TestParsePairingCodeValidationErrors(t *testing.T) {
+	pk, tk := testNoiseIdentity(t)
+	validCode := protocol.FormatPairingCode(protocol.PairingInfo{Path: "/ws", PublicKey: pk, Token: tk})
+	rawValid, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(validCode, protocol.PairingCodePrefix))
+	if err != nil {
+		t.Fatalf("decode valid code: %v", err)
+	}
+
+	makeRawCode := func(b []byte) string {
+		return protocol.PairingCodePrefix + base64.RawURLEncoding.EncodeToString(b)
+	}
+
+	// Wrong format version byte
+	badVer := append([]byte(nil), rawValid...)
+	badVer[0] = 0x03
+
+	// Trailing extra byte
+	trailingByte := append(append([]byte(nil), rawValid...), 0x00)
+
+	// Invalid P-384 key bytes (0x04 uncompressed prefix / invalid curve point)
+	badKey := append([]byte(nil), rawValid...)
+	badKey[1] = 0x04
+
+	// Empty token (tokenLen = 0)
+	emptyTok := make([]byte, 1+noise.PublicKeySize+2+2)
+	emptyTok[0] = rawValid[0]
+	copy(emptyTok[1:1+noise.PublicKeySize], rawValid[1:1+noise.PublicKeySize])
+
+	// Whitespace token ("   ")
+	wsTok := make([]byte, 0, 64)
+	wsTok = append(wsTok, rawValid[0])
+	wsTok = append(wsTok, rawValid[1:1+noise.PublicKeySize]...)
+	wsTok = binary.BigEndian.AppendUint16(wsTok, 3)
+	wsTok = append(wsTok, "   "...)
+	wsTok = binary.BigEndian.AppendUint16(wsTok, 0)
+
+	// Invalid path without leading slash
+	badPathNoSlash := make([]byte, 0, 128)
+	badPathNoSlash = append(badPathNoSlash, rawValid[:len(rawValid)-2]...)
+	badPathNoSlash = binary.BigEndian.AppendUint16(badPathNoSlash, 2)
+	badPathNoSlash = append(badPathNoSlash, "ws"...)
+
+	// Invalid path with query string
+	badPathQuery := make([]byte, 0, 128)
+	badPathQuery = append(badPathQuery, rawValid[:len(rawValid)-2]...)
+	badPathQuery = binary.BigEndian.AppendUint16(badPathQuery, 7)
+	badPathQuery = append(badPathQuery, "/ws?a=1"...)
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"whitespace only", "   \n\t  "},
+		{"prefix only", protocol.PairingCodePrefix},
+		{"https url", "https://example.com/ws"},
+		{"old hg:// with pk", "hg://1.2.3.4:8443/ws?pk=" + pk + "&tk=" + tk},
+		{"wrong prefix", "hg2_" + strings.TrimPrefix(validCode, protocol.PairingCodePrefix)},
+		{"padded base64", validCode + "="},
+		{"invalid base64 chars", protocol.PairingCodePrefix + "not!valid+base64/chars"},
+		{"truncated code", validCode[:40]},
+		{"truncated binary", makeRawCode(rawValid[:20])},
+		{"wrong version", makeRawCode(badVer)},
+		{"trailing byte", makeRawCode(trailingByte)},
+		{"invalid p384 pubkey", makeRawCode(badKey)},
+		{"empty token", makeRawCode(emptyTok)},
+		{"whitespace token", makeRawCode(wsTok)},
+		{"path missing leading slash", makeRawCode(badPathNoSlash)},
+		{"path with query", makeRawCode(badPathQuery)},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := protocol.ParsePairingCode(tc.raw)
+			if err == nil {
+				t.Fatalf("expected ParsePairingCode(%q) to fail", tc.raw)
+			}
+			if errors.Is(err, protocol.ErrLegacyV1PairingURI) {
+				t.Fatalf("ParsePairingCode(%q) unexpectedly returned ErrLegacyV1PairingURI", tc.raw)
+			}
+		})
+	}
+}
+
+func TestParseGatewayAddress(t *testing.T) {
+	valid := []struct {
+		raw          string
+		wantEndpoint string
+		wantPath     string
+	}{
+		{"jump.corp.internal:8443", "jump.corp.internal:8443", ""},
+		{"tunnel.example.com", "tunnel.example.com", ""},
+		{"tunnel.example.com/proxy-ws", "tunnel.example.com", "/proxy-ws"},
+		{"tunnel.example.com:443/custom/ws", "tunnel.example.com:443", "/custom/ws"},
+		{"tunnel.example.com/", "tunnel.example.com", "/"},
+		{"10.0.0.1:9000", "10.0.0.1:9000", ""},
+		{"1.2.3.4", "1.2.3.4", ""},
+		{"[::1]:8443", "[::1]:8443", ""},
+		{"[2001:db8::1]", "[2001:db8::1]", ""},
+		{"[2001:db8::1]:443/ws-v6", "[2001:db8::1]:443", "/ws-v6"},
+		{"%5B2001:db8::1%5D:8443", "[2001:db8::1]:8443", ""},
+		{"%5b2001:db8::1%5d/ws-v6", "[2001:db8::1]", "/ws-v6"},
+		{"  127.0.0.1:8443  ", "127.0.0.1:8443", ""},
+		{"wss", "wss", ""},
+	}
+	for _, tc := range valid {
+		ep, pathOv, err := protocol.ParseGatewayAddress(tc.raw)
 		if err != nil {
-			t.Fatalf("ParsePairingURI(%q): %v", uri, err)
+			t.Fatalf("ParseGatewayAddress(%q): %v", tc.raw, err)
 		}
-		wantPath := tc.Path
-		if wantPath == "" {
-			wantPath = "/ws"
-		}
-		if got.Endpoint != tc.Endpoint || got.Path != wantPath || got.Fingerprint != fp || got.Token != tc.Token {
-			t.Fatalf("mismatch: got %+v want endpoint=%q path=%q", got, tc.Endpoint, wantPath)
+		if ep != tc.wantEndpoint || pathOv != tc.wantPath {
+			t.Fatalf("ParseGatewayAddress(%q) = (%q, %q), want (%q, %q)", tc.raw, ep, pathOv, tc.wantEndpoint, tc.wantPath)
 		}
 	}
 
-	invalid := []string{
-		"",
-		"https://example.com/ws",
-		"hg://wss/",
-		"hg://wss/no-port/ws?fp=" + fp + "&tk=abc",
-		"hg://wss/1.2.3.4:8443/ws?fp=sha256:short&tk=abc",
-		"hg://wss/1.2.3.4:8443/ws?fp=" + fp,
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"whitespace", "   "},
+		{"internal space", "1.2.3.4 :8443"},
+		{"https scheme", "https://example.com"},
+		{"ws scheme", "ws://1.2.3.4:8443/ws"},
+		{"wss scheme", "wss://1.2.3.4:8443/ws"},
+		{"hg scheme", "hg://1.2.3.4:8443/ws"},
+		{"opaque scheme", "hg:1.2.3.4:8443"},
+		{"path only", "/ws"},
+		{"port without host", ":8443"},
+		{"userinfo user", "user@1.2.3.4:8443"},
+		{"userinfo user:pass", "user:pass@example.com"},
+		{"empty userinfo", "@example.com"},
+		{"query", "example.com/ws?pk=1"},
+		{"fragment", "1.2.3.4:8443#frag"},
+		{"trailing hash", "1.2.3.4:8443#"},
+		{"port zero", "1.2.3.4:0"},
+		{"port leading zero", "1.2.3.4:0443"},
+		{"port over 65535", "1.2.3.4:65536"},
+		{"port non-numeric", "example.com:abc"},
+		{"port negative", "example.com:-1"},
+		{"port plus sign", "example.com:+443"},
+		{"port empty colon", "example.com:"},
+		{"ipv6 port zero", "[::1]:0"},
+		{"ipv6 port overflow", "[::1]:70000"},
+		{"ipv6 port empty colon", "[::1]:"},
+		{"ipv6 unbracketed loopback", "::1"},
+		{"ipv6 unbracketed addr", "2001:db8::1"},
+		{"ipv6 unbracketed with port", "2001:db8::1:8443"},
+		{"bracketed domain", "[example.com]"},
+		{"bracketed ipv4", "[1.2.3.4]:8443"},
+		{"empty brackets", "[]"},
+		{"unclosed bracket", "[2001:db8::1"},
+		{"malformed ipv4", "999.999.999.999"},
+		{"leading hyphen host", "-bad.example.com"},
+		{"trailing hyphen host", "bad-.example.com"},
+		{"empty dns label", "a..b"},
 	}
-	for _, raw := range invalid {
-		if _, err := protocol.ParsePairingURI(raw); err == nil {
-			t.Fatalf("expected ParsePairingURI(%q) to fail", raw)
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if ep, p, err := protocol.ParseGatewayAddress(tc.raw); err == nil {
+				t.Fatalf("expected ParseGatewayAddress(%q) to fail, got (%q, %q)", tc.raw, ep, p)
+			}
+		})
+	}
+}
+
+func TestResolvePairingPath(t *testing.T) {
+	if got := protocol.ResolvePairingPath("/ws", ""); got != "/ws" {
+		t.Fatalf("got %q want /ws", got)
+	}
+	if got := protocol.ResolvePairingPath("/ws-custom", ""); got != "/ws-custom" {
+		t.Fatalf("got %q want /ws-custom", got)
+	}
+	if got := protocol.ResolvePairingPath("/ws-custom", "/proxy-ws"); got != "/proxy-ws" {
+		t.Fatalf("got %q want /proxy-ws", got)
+	}
+	if got := protocol.ResolvePairingPath("", ""); got != "/ws" {
+		t.Fatalf("got %q want /ws", got)
+	}
+}
+
+func TestEndpointPort(t *testing.T) {
+	cases := []struct {
+		endpoint string
+		want     string
+	}{
+		{"tunnel.example.com", ""},
+		{"tunnel.example.com:443", "443"},
+		{"1.2.3.4:8443", "8443"},
+		{"1.2.3.4", ""},
+		{"[2001:db8::1]", ""},
+		{"[2001:db8::1]:443", "443"},
+		{"  [::1]:8443  ", "8443"},
+		{"", ""},
+		{":8443", ""},
+		{"2001:db8::1", ""},
+	}
+	for _, tc := range cases {
+		if got := protocol.EndpointPort(tc.endpoint); got != tc.want {
+			t.Fatalf("EndpointPort(%q) = %q, want %q", tc.endpoint, got, tc.want)
 		}
+	}
+}
+
+func TestCanonicalKey(t *testing.T) {
+	// Equivalent TLS endpoints: omitted port == :443, case-insensitive host, default path.
+	kTLSDefault := protocol.CanonicalKey("a.com", "/ws", true)
+	kTLS443 := protocol.CanonicalKey("A.COM:443", "", true)
+	if kTLSDefault != kTLS443 {
+		t.Fatalf("expected TLS canonical equivalence: %q != %q", kTLSDefault, kTLS443)
+	}
+
+	// Equivalent non-TLS endpoints: omitted port == :80.
+	kPlainDefault := protocol.CanonicalKey("a.com", "/ws", false)
+	kPlain80 := protocol.CanonicalKey("a.com:80", "ws", false)
+	if kPlainDefault != kPlain80 {
+		t.Fatalf("expected non-TLS canonical equivalence: %q != %q", kPlainDefault, kPlain80)
+	}
+
+	// Same address with TLS true vs false must remain distinct.
+	if kTLSDefault == kPlainDefault {
+		t.Fatalf("TLS=true and TLS=false must produce distinct keys: %q", kTLSDefault)
+	}
+	if protocol.CanonicalKey("a.com:8443", "/ws", true) == protocol.CanonicalKey("a.com:8443", "/ws", false) {
+		t.Fatalf("explicit port with TLS=true vs TLS=false must produce distinct keys")
+	}
+
+	// Distinct ports must produce distinct keys.
+	if protocol.CanonicalKey("a.com:8443", "/ws", true) == kTLSDefault {
+		t.Fatalf("different ports must produce distinct keys")
+	}
+
+	// IPv6 canonical equivalence (uppercase/leading zeros + default port).
+	kV6A := protocol.CanonicalKey("[2001:0DB8::1]", "/ws", true)
+	kV6B := protocol.CanonicalKey("[2001:db8::1]:443", "", true)
+	if kV6A != kV6B {
+		t.Fatalf("expected IPv6 TLS equivalence: %q != %q", kV6A, kV6B)
+	}
+	kV6PlainA := protocol.CanonicalKey("[::1]", "/ws", false)
+	kV6PlainB := protocol.CanonicalKey("[0:0::1]:80", "/ws", false)
+	if kV6PlainA != kV6PlainB {
+		t.Fatalf("expected IPv6 plain equivalence: %q != %q", kV6PlainA, kV6PlainB)
+	}
+	if protocol.CanonicalKey("[::1]:8443", "/ws", true) == protocol.CanonicalKey("[::1]:8443", "/ws", false) {
+		t.Fatalf("IPv6 TLS=true vs TLS=false must be distinct")
+	}
+
+	// Paths are case-sensitive and distinct.
+	if protocol.CanonicalKey("a.com", "/ws", true) == protocol.CanonicalKey("a.com", "/ws2", true) {
+		t.Fatalf("different paths must produce distinct keys")
+	}
+	if protocol.CanonicalKey("a.com", "/ws", true) == protocol.CanonicalKey("a.com", "/WS", true) {
+		t.Fatalf("path case difference must produce distinct keys")
 	}
 }
 
@@ -57,15 +413,21 @@ func TestStreamControlAndUDPFraming(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := protocol.WriteResponse(&buf, protocol.StatusOK, protocol.EncodeRTT(42)); err != nil {
-		t.Fatalf("WriteResponse: %v", err)
+	if err := protocol.WriteResponse(&buf, protocol.StatusOK, nil); err != nil {
+		t.Fatalf("WriteResponse(nil): %v", err)
 	}
 	st, extra, err := protocol.ReadResponse(&buf)
-	if err != nil || st != protocol.StatusOK {
-		t.Fatalf("ReadResponse mismatch: st=%d err=%v", st, err)
+	if err != nil || st != protocol.StatusOK || len(extra) != 0 {
+		t.Fatalf("ReadResponse(nil) mismatch: st=%d extra=%q err=%v", st, string(extra), err)
 	}
-	if rtt, ok := protocol.DecodeRTT(extra); !ok || rtt != 42 {
-		t.Fatalf("DecodeRTT mismatch: rtt=%d ok=%v", rtt, ok)
+
+	buf.Reset()
+	if err := protocol.WriteResponse(&buf, protocol.StatusDialFailed, []byte("connection refused")); err != nil {
+		t.Fatalf("WriteResponse(extra): %v", err)
+	}
+	st, extra, err = protocol.ReadResponse(&buf)
+	if err != nil || st != protocol.StatusDialFailed || string(extra) != "connection refused" {
+		t.Fatalf("ReadResponse(extra) mismatch: st=%d extra=%q err=%v", st, string(extra), err)
 	}
 
 	// UDP framing round-trip + max-size enforcement

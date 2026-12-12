@@ -114,17 +114,18 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 	statusWord := a.tr("status.disabled")
 	statusPillBg := pal.pillBg
 	statusPillFg := th.TextMuted
-	if isActive {
+	switch {
+	case isActive:
 		dotColor = th.Success
 		statusWord = a.tr("status.online")
 		statusPillBg = th.Success.Alpha(0.12)
 		statusPillFg = th.Success
-	} else if isReconnecting {
+	case isReconnecting:
 		dotColor = th.Warning
 		statusWord = a.tr("status.reconnecting")
 		statusPillBg = th.Warning.Alpha(0.14)
 		statusPillFg = th.Warning
-	} else if isWaiting {
+	case isWaiting:
 		dotColor = th.TextMuted.Alpha(0.55)
 		statusWord = a.tr("status.waiting")
 	}
@@ -163,21 +164,22 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 			// Right Clean Borderless Icon Toolbar + Direct Delete + Switch + Soft Blue Count Pill + Chevron
 			delKey := "grp:" + grp.ID
 			mdui.Row(c).Gap(4).AlignItems(mdui.Center).Children(func() {
-				if iconBtn(c, "probe-"+grp.ID, 28, a.icons.ActProbe, a.tr("groups.probe"), mdui.Color{}) {
+				if iconBtn(c, "probe-"+grp.ID, 28, a.icons.ActProbe, a.tr("groups.probe")) {
 					a.expandOnlyGroup(grp.ID)
-					if !grp.Enabled || snap.PausedAll {
+					switch {
+					case !grp.Enabled || snap.PausedAll:
 						a.showToast(a.tr("groups.probe_need_enable"))
-					} else if gwSt.State != model.GatewayConnected {
+					case gwSt.State != model.GatewayConnected:
 						a.showToast(a.tr("groups.probe_need_online"))
-					} else {
+					default:
 						go a.engine.ProbeGroup(grp.ID)
 						a.showToast(grp.Name + " · " + a.tr("groups.probe"))
 					}
 				}
-				if iconBtn(c, "add-"+grp.ID, 28, a.icons.ActPlus, a.tr("groups.add_rule"), mdui.Color{}) {
+				if iconBtn(c, "add-"+grp.ID, 28, a.icons.ActPlus, a.tr("groups.add_rule")) {
 					a.openRuleModal(grp.ID, nil)
 				}
-				if iconBtn(c, "edit-"+grp.ID, 28, a.icons.ActEdit, a.tr("groups.edit"), mdui.Color{}) {
+				if iconBtn(c, "edit-"+grp.ID, 28, a.icons.ActEdit, a.tr("groups.edit")) {
 					gCopy := grp
 					a.openCreateGroupModal(snap, &gCopy)
 				}
@@ -188,7 +190,7 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 					if confirmPill.Clicked() && a.armOrConfirmDelete(delKey) {
 						_ = a.engine.DeleteGroup(grp.ID)
 					}
-				} else if iconBtn(c, "rmgrp-"+grp.ID, 28, a.icons.ActTrash, a.tr("groups.delete"), mdui.Color{}) {
+				} else if iconBtn(c, "rmgrp-"+grp.ID, 28, a.icons.ActTrash, a.tr("groups.delete")) {
 					a.armOrConfirmDelete(delKey)
 				}
 
@@ -264,16 +266,17 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 	statusColor := th.TextMuted
 	statusTip := ""
 
-	if !rule.Enabled {
+	switch {
+	case !rule.Enabled:
 		statusText = a.tr("status.paused")
-	} else if grpReconnecting {
+	case grpReconnecting:
 		dotColor = th.Warning
 		statusText = a.tr("status.reconnecting")
 		statusColor = th.Warning
-	} else if grpWaiting {
+	case grpWaiting:
 		dotColor = th.TextMuted.Alpha(0.55)
 		statusText = a.tr("status.standby")
-	} else if live {
+	case live:
 		if rs.Probed && !rs.Reachable && rule.NormalizedProto() != model.ProtoUDP {
 			dotColor = th.Danger
 			statusText = a.tr("status.refused")
@@ -282,18 +285,19 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 		} else {
 			dotColor = th.Success
 			statusColor = th.Success
-			if rule.NormalizedProto() == model.ProtoUDP {
+			switch {
+			case rule.NormalizedProto() == model.ProtoUDP:
 				statusText = a.tr("status.udp_ready")
 				if rs.RTTMs > 0 {
 					statusText = fmt.Sprintf("%dms", rs.RTTMs)
 				}
-			} else if rs.RTTMs > 0 {
+			case rs.RTTMs > 0:
 				statusText = fmt.Sprintf("%dms", rs.RTTMs)
-			} else {
+			default:
 				statusText = a.tr("status.online")
 			}
 		}
-	} else if rs.LastError != "" {
+	case rs.LastError != "":
 		dotColor = th.Danger
 		if isBindPermissionError(rs.LastError) {
 			statusText = a.tr("status.port_denied")
@@ -347,10 +351,10 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 			})
 
 			mdui.Row(c).Gap(2).AlignItems(mdui.Center).Children(func() {
-				if iconBtn(c, "cp-"+rule.ID, 24, a.icons.ActCopy, copyAddr, mdui.Color{}) {
+				if iconBtn(c, "cp-"+rule.ID, 24, a.icons.ActCopy, copyAddr) {
 					a.copyToClipboard(copyAddr, fmt.Sprintf("%s (%s)", rule.Name, copyAddr))
 				}
-				if iconBtn(c, "ed-"+rule.ID, 24, a.icons.ActEdit, a.tr("groups.edit"), mdui.Color{}) {
+				if iconBtn(c, "ed-"+rule.ID, 24, a.icons.ActEdit, a.tr("groups.edit")) {
 					rCopy := rule
 					a.openRuleModal(groupID, &rCopy)
 				}
@@ -360,7 +364,7 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 					toggleIcon = a.icons.ActPlay
 					toggleTip = a.tr("groups.enable")
 				}
-				if iconBtn(c, "tg-"+rule.ID, 24, toggleIcon, toggleTip, mdui.Color{}) {
+				if iconBtn(c, "tg-"+rule.ID, 24, toggleIcon, toggleTip) {
 					_ = a.engine.ToggleRule(groupID, rule.ID)
 				}
 				if a.isDeleteArmed(delKey) {
@@ -370,7 +374,7 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 					if confirmPill.Clicked() && a.armOrConfirmDelete(delKey) {
 						_ = a.engine.DeleteRule(groupID, rule.ID)
 					}
-				} else if iconBtn(c, "rm-"+rule.ID, 24, a.icons.ActTrash, a.tr("groups.delete"), mdui.Color{}) {
+				} else if iconBtn(c, "rm-"+rule.ID, 24, a.icons.ActTrash, a.tr("groups.delete")) {
 					a.armOrConfirmDelete(delKey)
 				}
 			})
@@ -398,7 +402,7 @@ func (a *App) openCreateGroupModal(snap model.Snapshot, edit *model.GroupConfig)
 	a.groupModalOpen = true
 }
 
-func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot, pal palette) {
+func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot) {
 	if !a.groupModalOpen {
 		return
 	}
@@ -527,7 +531,7 @@ func (a *App) openRuleModal(groupID string, edit *model.RuleConfig) {
 	a.ruleModalOpen = true
 }
 
-func (a *App) renderRuleModal(c *mdui.Context, snap model.Snapshot, pal palette) {
+func (a *App) renderRuleModal(c *mdui.Context, snap model.Snapshot) {
 	if !a.ruleModalOpen {
 		return
 	}

@@ -211,12 +211,13 @@ func findUDP4OwnerPID(srcIP [4]byte, srcPort uint16) uint32 {
 		if ntohsDWORD(row.LocalPort) != srcPort {
 			continue
 		}
-		if row.LocalAddr == srcIP {
+		switch row.LocalAddr {
+		case srcIP:
 			if row.OwningPID != selfPID {
 				return row.OwningPID
 			}
 			selfFallback = row.OwningPID
-		} else if row.LocalAddr == zero4 {
+		case zero4:
 			if row.OwningPID != selfPID {
 				wildcardPID = row.OwningPID
 			} else if selfFallback == 0 {
@@ -248,12 +249,13 @@ func findUDP6OwnerPID(srcIP [16]byte, srcPort uint16) uint32 {
 		if ntohsDWORD(row.LocalPort) != srcPort {
 			continue
 		}
-		if row.LocalAddr == srcIP {
+		switch row.LocalAddr {
+		case srcIP:
 			if row.OwningPID != selfPID {
 				return row.OwningPID
 			}
 			selfFallback = row.OwningPID
-		} else if row.LocalAddr == zero16 {
+		case zero16:
 			if row.OwningPID != selfPID {
 				wildcardPID = row.OwningPID
 			} else if selfFallback == 0 {
@@ -280,7 +282,7 @@ func queryProcessName(pid uint32) string {
 	if h == 0 {
 		return ""
 	}
-	defer procCloseHandle.Call(h)
+	defer func() { _, _, _ = procCloseHandle.Call(h) }()
 
 	buf := make([]uint16, 512)
 	size := uint32(len(buf))

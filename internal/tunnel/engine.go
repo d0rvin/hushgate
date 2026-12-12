@@ -20,15 +20,16 @@ type ConfigPersister interface {
 }
 
 type ruleRuntime struct {
-	rule       model.RuleConfig
-	groupName  string
-	gwID       string
-	gwName     string
-	allowLAN   bool
-	listenAddr string
-	tcpLns     []*TCPListener
-	udpLns     []*UDPListener
-	errText    string
+	rule           model.RuleConfig
+	groupName      string
+	gwID           string
+	gwName         string
+	allowLAN       bool
+	listenAddr     string
+	udpIdleTimeout time.Duration
+	tcpLns         []*TCPListener
+	udpLns         []*UDPListener
+	errText        string
 }
 
 func (rr *ruleRuntime) updateMeta(meta ConnMeta) {
@@ -74,8 +75,9 @@ type Engine struct {
 	ruleProbes  map[string]model.RuleStatus
 	conns       *ConnTracker
 	logs        []model.LogEntry
-	subscribers map[int]func()
-	nextSubID   int
+	subscribers  map[int]func()
+	nextSubID    int
+	probeResetCh chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,18 +85,21 @@ type Engine struct {
 }
 
 func NewEngine(initial model.AppConfig, persister ConfigPersister) *Engine {
+	cfg := initial.Clone()
+	cfg.Settings = cfg.Settings.Normalize()
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:         initial.Clone(),
-		persister:   persister,
-		sessions:    make(map[string]*GatewaySession),
-		gwStatus:    make(map[string]model.GatewayStatus),
-		listeners:   make(map[string]*ruleRuntime),
-		ruleProbes:  make(map[string]model.RuleStatus),
-		conns:       NewConnTracker(nil),
-		subscribers: make(map[int]func()),
-		ctx:         ctx,
-		cancel:      cancel,
+		cfg:          cfg,
+		persister:    persister,
+		sessions:     make(map[string]*GatewaySession),
+		gwStatus:     make(map[string]model.GatewayStatus),
+		listeners:    make(map[string]*ruleRuntime),
+		ruleProbes:   make(map[string]model.RuleStatus),
+		conns:        NewConnTracker(nil),
+		subscribers:  make(map[int]func()),
+		probeResetCh: make(chan struct{}, 1),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	return e
 }
@@ -301,20 +306,30 @@ func (e *Engine) Snapshot() model.Snapshot {
 
 // --- Configuration Commands ---
 
-func (e *Engine) AddGatewayFromPairing(name, pairingURI string) (model.GatewayConfig, error) {
-	info, err := protocol.ParsePairingURI(pairingURI)
+func (e *Engine) AddGatewayFromPairing(name, address, pairingCode string, useTLS, tlsInsecure bool) (model.GatewayConfig, error) {
+	endpoint, pathOverride, err := protocol.ParseGatewayAddress(address)
 	if err != nil {
 		return model.GatewayConfig{}, err
 	}
+	info, err := protocol.ParsePairingCode(pairingCode)
+	if err != nil {
+		return model.GatewayConfig{}, err
+	}
+	wsPath := protocol.ResolvePairingPath(info.Path, pathOverride)
 	if name == "" {
-		name = info.Endpoint
+		name = endpoint
+	}
+	if !useTLS {
+		tlsInsecure = false
 	}
 	gw := model.GatewayConfig{
 		ID:          newID("gw"),
 		Name:        name,
-		Endpoint:    info.Endpoint,
-		Path:        info.Path,
-		Fingerprint: info.Fingerprint,
+		TLS:         useTLS,
+		TLSInsecure: tlsInsecure,
+		Endpoint:    endpoint,
+		Path:        wsPath,
+		PublicKey:   info.PublicKey,
 		Token:       info.Token,
 	}
 	e.mu.Lock()
@@ -328,23 +343,34 @@ func (e *Engine) AddGatewayFromPairing(name, pairingURI string) (model.GatewayCo
 	return gw, err
 }
 
-func (e *Engine) UpdateGatewayFromPairing(id, name, pairingURI string) (model.GatewayConfig, error) {
-	info, err := protocol.ParsePairingURI(pairingURI)
+func (e *Engine) UpdateGatewayFromPairing(id, name, address, pairingCode string, useTLS, tlsInsecure bool) (model.GatewayConfig, error) {
+	endpoint, pathOverride, err := protocol.ParseGatewayAddress(address)
 	if err != nil {
 		return model.GatewayConfig{}, err
 	}
+	info, err := protocol.ParsePairingCode(pairingCode)
+	if err != nil {
+		return model.GatewayConfig{}, err
+	}
+	wsPath := protocol.ResolvePairingPath(info.Path, pathOverride)
 	if name == "" {
-		name = info.Endpoint
+		name = endpoint
+	}
+	if !useTLS {
+		tlsInsecure = false
 	}
 	e.mu.Lock()
-	var updated model.GatewayConfig
+	var oldGW, updated model.GatewayConfig
 	found := false
 	for i := range e.cfg.Gateways {
 		if e.cfg.Gateways[i].ID == id {
+			oldGW = e.cfg.Gateways[i]
 			e.cfg.Gateways[i].Name = name
-			e.cfg.Gateways[i].Endpoint = info.Endpoint
-			e.cfg.Gateways[i].Path = info.Path
-			e.cfg.Gateways[i].Fingerprint = info.Fingerprint
+			e.cfg.Gateways[i].TLS = useTLS
+			e.cfg.Gateways[i].TLSInsecure = tlsInsecure
+			e.cfg.Gateways[i].Endpoint = endpoint
+			e.cfg.Gateways[i].Path = wsPath
+			e.cfg.Gateways[i].PublicKey = info.PublicKey
 			e.cfg.Gateways[i].Token = info.Token
 			updated = e.cfg.Gateways[i]
 			found = true
@@ -355,6 +381,9 @@ func (e *Engine) UpdateGatewayFromPairing(id, name, pairingURI string) (model.Ga
 	if !found {
 		e.mu.Unlock()
 		return model.GatewayConfig{}, fmt.Errorf("gateway %q not found", id)
+	}
+	if !sameGatewayTransport(oldGW, updated) {
+		delete(e.gwStatus, id)
 	}
 	e.reconcileLocked()
 	cfgCopy := e.cfg.Clone()
@@ -477,19 +506,6 @@ func (e *Engine) SetGroupEnabled(groupID string, enabled bool) error {
 	err := e.persistConfig(cfgCopy)
 	e.notify()
 	return err
-}
-
-func (e *Engine) ToggleGroup(groupID string) error {
-	e.mu.Lock()
-	var want bool
-	for _, g := range e.cfg.Groups {
-		if g.ID == groupID {
-			want = !(g.Enabled && !e.pausedAll)
-			break
-		}
-	}
-	e.mu.Unlock()
-	return e.SetGroupEnabled(groupID, want)
 }
 
 func (e *Engine) AddRule(groupID string, rule model.RuleConfig) (model.RuleConfig, error) {
@@ -684,6 +700,69 @@ func (e *Engine) SetAllowLAN(allow bool) error {
 	return err
 }
 
+// UpdateAdvancedSettings validates, persists, and hot-applies client-side connection tuning parameters.
+func (e *Engine) UpdateAdvancedSettings(next model.Settings) error {
+	if err := next.ValidateAdvanced(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	old := e.cfg.Settings
+	next.Language = old.Language
+	next.AllowLAN = old.AllowLAN
+	if old == next {
+		e.mu.Unlock()
+		return nil
+	}
+
+	keepAliveChanged := old.KeepAliveSec != next.KeepAliveSec
+	probeChanged := old.ProbeIntervalSec != next.ProbeIntervalSec
+	udpIdleChanged := old.UDPIdleTimeoutSec != next.UDPIdleTimeoutSec
+
+	e.cfg.Settings = next
+	opts := sessionTimingFromSettings(next)
+	var reconnectSessions []*GatewaySession
+	for _, sess := range e.sessions {
+		sess.UpdateTimingOptions(opts)
+		if keepAliveChanged {
+			reconnectSessions = append(reconnectSessions, sess)
+		}
+	}
+	e.appendLogLocked("info", fmt.Sprintf(
+		"Updated advanced settings (handshake=%ds, keepalive=%ds, max-backoff=%ds, grace=%ds, dial=%ds, probe=%ds, udp-idle=%ds)",
+		next.HandshakeTimeoutSec, next.KeepAliveSec, next.MaxBackoffSec, next.ReconnectGraceSec,
+		next.DialTimeoutSec, next.ProbeIntervalSec, next.UDPIdleTimeoutSec,
+	))
+	if udpIdleChanged {
+		e.reconcileLocked()
+	}
+	cfgCopy := e.cfg.Clone()
+	e.mu.Unlock()
+
+	for _, sess := range reconnectSessions {
+		sess.TriggerReconnect("keepalive setting updated")
+	}
+	if probeChanged {
+		select {
+		case e.probeResetCh <- struct{}{}:
+		default:
+		}
+	}
+	err := e.persistConfig(cfgCopy)
+	e.notify()
+	return err
+}
+
+func sessionTimingFromSettings(s model.Settings) SessionOptions {
+	s = s.Normalize()
+	return SessionOptions{
+		KeepAlive:        time.Duration(s.KeepAliveSec) * time.Second,
+		HandshakeTimeout: time.Duration(s.HandshakeTimeoutSec) * time.Second,
+		MaxBackoff:       time.Duration(s.MaxBackoffSec) * time.Second,
+		ReconnectGrace:   time.Duration(s.ReconnectGraceSec) * time.Second,
+		DialTimeout:      time.Duration(s.DialTimeoutSec) * time.Second,
+	}
+}
+
 func (e *Engine) ClearLogs() {
 	e.mu.Lock()
 	e.logs = nil
@@ -738,7 +817,6 @@ func (e *Engine) ProbeGroup(groupID string) {
 				Probed:     true,
 				Reachable:  err == nil,
 				RTTMs:      rtt,
-				UpdatedAt:  time.Now(),
 			}
 			if err != nil {
 				rs.LastError = err.Error()
@@ -766,29 +844,42 @@ func (e *Engine) ruleExistsLocked(ruleID string) bool {
 }
 
 func (e *Engine) probeLoop() {
-	e.mu.Lock()
-	sec := e.cfg.Settings.ProbeIntervalSec
-	e.mu.Unlock()
-	if sec <= 0 {
-		sec = 30
-	}
-	ticker := time.NewTicker(time.Duration(sec) * time.Second)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-e.ctx.Done():
-			return
-		case <-ticker.C:
-			e.mu.Lock()
-			groupIDs := make([]string, 0, len(e.cfg.Groups))
-			for _, g := range e.cfg.Groups {
-				if g.Enabled && !e.pausedAll {
-					groupIDs = append(groupIDs, g.ID)
-				}
+		e.mu.Lock()
+		sec := e.cfg.Settings.ProbeIntervalSec
+		e.mu.Unlock()
+
+		if sec <= 0 {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-e.probeResetCh:
+				continue
 			}
-			e.mu.Unlock()
-			for _, gid := range groupIDs {
-				e.ProbeGroup(gid)
+		}
+
+		ticker := time.NewTicker(time.Duration(sec) * time.Second)
+		reset := false
+		for !reset {
+			select {
+			case <-e.ctx.Done():
+				ticker.Stop()
+				return
+			case <-e.probeResetCh:
+				ticker.Stop()
+				reset = true
+			case <-ticker.C:
+				e.mu.Lock()
+				groupIDs := make([]string, 0, len(e.cfg.Groups))
+				for _, g := range e.cfg.Groups {
+					if g.Enabled && !e.pausedAll {
+						groupIDs = append(groupIDs, g.ID)
+					}
+				}
+				e.mu.Unlock()
+				for _, gid := range groupIDs {
+					e.ProbeGroup(gid)
+				}
 			}
 		}
 	}
@@ -804,9 +895,11 @@ func (e *Engine) persistConfig(cfg model.AppConfig) error {
 }
 
 func sameGatewayTransport(a, b model.GatewayConfig) bool {
-	return a.Endpoint == b.Endpoint &&
+	return a.TLS == b.TLS &&
+		a.TLSInsecure == b.TLSInsecure &&
+		a.Endpoint == b.Endpoint &&
 		a.Path == b.Path &&
-		a.Fingerprint == b.Fingerprint &&
+		a.PublicKey == b.PublicKey &&
 		a.Token == b.Token
 }
 
@@ -836,17 +929,14 @@ func (e *Engine) reconcileLocked() {
 		if !needed || !sameGatewayTransport(sess.cfg, cfg) {
 			go sess.Close()
 			delete(e.sessions, id)
-			e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayStandby, UpdatedAt: time.Now()}
+			e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayStandby}
 		} else if sess.displayName() != cfg.Name {
 			sess.SetDisplayName(cfg.Name)
 		}
 	}
 
 	// 3. Start sessions for newly needed gateways.
-	keepAlive := time.Duration(e.cfg.Settings.KeepAliveSec) * time.Second
-	if keepAlive <= 0 {
-		keepAlive = 5 * time.Second
-	}
+	timing := sessionTimingFromSettings(e.cfg.Settings)
 	for id, gwCfg := range neededGWs {
 		if _, exists := e.sessions[id]; exists {
 			continue
@@ -854,23 +944,25 @@ func (e *Engine) reconcileLocked() {
 		gwID := id
 		var sess *GatewaySession
 		var err error
-		sess, err = NewGatewaySession(gwCfg, SessionOptions{
-			KeepAlive: keepAlive,
-			OnStateChange: func(st model.GatewayStatus) {
-				go e.onGatewayStateChange(gwID, sess, st)
-			},
-			OnLog: func(level, msg string) {
-				go func() {
-					e.mu.Lock()
-					e.appendLogLocked(level, msg)
-					e.mu.Unlock()
-					e.notify()
-				}()
-			},
-		})
+		opts := timing
+		opts.OnStateChange = func(st model.GatewayStatus) {
+			go e.onGatewayStateChange(gwID, sess, st)
+		}
+		opts.OnLog = func(level, msg string) {
+			go func() {
+				e.mu.Lock()
+				e.appendLogLocked(level, msg)
+				e.mu.Unlock()
+				e.notify()
+			}()
+		}
+		sess, err = NewGatewaySession(gwCfg, opts)
 		if err != nil {
-			e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayUnreachable, LastError: err.Error(), UpdatedAt: time.Now()}
-			e.appendLogLocked("error", err.Error())
+			prevErr := e.gwStatus[id].LastError
+			e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayUnreachable, LastError: err.Error()}
+			if prevErr != err.Error() {
+				e.appendLogLocked("error", err.Error())
+			}
 			continue
 		}
 		e.sessions[id] = sess
@@ -918,6 +1010,7 @@ func (e *Engine) reconcileLocked() {
 	// When a rule is disabled/deleted/paused (!ok), also terminate its active connections.
 	// When only display names (group/gateway) changed, update listener metadata in place.
 	allowLAN := e.cfg.Settings.AllowLAN
+	udpIdleTimeout := time.Duration(e.cfg.Settings.Normalize().UDPIdleTimeoutSec) * time.Second
 	for id, rr := range e.listeners {
 		want, ok := desiredRules[id]
 		if !ok {
@@ -943,6 +1036,36 @@ func (e *Engine) reconcileLocked() {
 				RemoteAddr:  want.rule.RemoteAddr,
 			})
 		}
+		// Hot-rebind only UDP listeners when UDPIdleTimeoutSec changes so live TCP streams stay untouched.
+		if rr.udpIdleTimeout != udpIdleTimeout {
+			rr.udpIdleTimeout = udpIdleTimeout
+			if want.rule.NormalizedProto().HasUDP() {
+				for _, ln := range rr.udpLns {
+					if ln != nil {
+						_ = ln.Close()
+					}
+				}
+				rr.udpLns = nil
+				meta := ConnMeta{
+					RuleID:      want.rule.ID,
+					GroupName:   want.groupName,
+					RuleName:    want.rule.Name,
+					GatewayName: want.gwName,
+					LocalPort:   want.rule.LocalPort,
+					RemoteAddr:  want.rule.RemoteAddr,
+				}
+				lns, err := startDualUDPListeners(want.rule.BindAddrs(allowLAN), want.rule.RemoteAddr, want.sess, UDPOptions{IdleTimeout: udpIdleTimeout}, e.conns, meta)
+				if err != nil {
+					rr.errText = err.Error()
+					e.appendLogLocked("error", fmt.Sprintf("UDP %s failed: %v", rr.listenAddr, err))
+				} else {
+					rr.udpLns = lns
+					if len(rr.tcpLns) > 0 || !want.rule.NormalizedProto().HasTCP() {
+						rr.errText = ""
+					}
+				}
+			}
+		}
 	}
 
 	// Start newly desired listeners (dual-stack IPv4 + IPv6 for both localhost and LAN modes).
@@ -961,12 +1084,13 @@ func (e *Engine) reconcileLocked() {
 			RemoteAddr:  want.rule.RemoteAddr,
 		}
 		rr := &ruleRuntime{
-			rule:       want.rule,
-			groupName:  want.groupName,
-			gwID:       want.gwID,
-			gwName:     want.gwName,
-			allowLAN:   allowLAN,
-			listenAddr: displayAddr,
+			rule:           want.rule,
+			groupName:      want.groupName,
+			gwID:           want.gwID,
+			gwName:         want.gwName,
+			allowLAN:       allowLAN,
+			listenAddr:     displayAddr,
+			udpIdleTimeout: udpIdleTimeout,
 		}
 		proto := want.rule.NormalizedProto()
 		if proto.HasTCP() {
@@ -979,7 +1103,7 @@ func (e *Engine) reconcileLocked() {
 			}
 		}
 		if proto.HasUDP() {
-			lns, err := startDualUDPListeners(bindAddrs, want.rule.RemoteAddr, want.sess, UDPOptions{}, e.conns, meta)
+			lns, err := startDualUDPListeners(bindAddrs, want.rule.RemoteAddr, want.sess, UDPOptions{IdleTimeout: udpIdleTimeout}, e.conns, meta)
 			if err != nil {
 				rr.errText = err.Error()
 				e.appendLogLocked("error", fmt.Sprintf("UDP %s failed: %v", displayAddr, err))

@@ -67,11 +67,9 @@ func PortalGateTemplateSVG(state model.HealthState) string {
 	}
 }
 
-// StatusIcons caches parsed SVGs and crisp rasterized PNGs for all three service health states.
+// StatusIcons caches parsed SVGs and crisp rasterized PNGs for the brand logo and status-colored tray icons.
 type StatusIcons struct {
-	ActiveSVG       *mdui.SVG
-	ReconnectingSVG *mdui.SVG
-	StandbySVG      *mdui.SVG
+	ActiveSVG *mdui.SVG
 
 	Active       []byte // 64x64 colored tray PNG (Windows/Linux)
 	Reconnecting []byte // 64x64 colored tray PNG (Windows/Linux)
@@ -81,9 +79,7 @@ type StatusIcons struct {
 	TemplateReconnecting []byte // 64x64 monochrome template tray PNG (macOS)
 	TemplateStandby      []byte // 64x64 monochrome template tray PNG (macOS)
 
-	WindowActive       []byte // 128x128 window/taskbar PNG
-	WindowReconnecting []byte // 128x128 window/taskbar PNG
-	WindowStandby      []byte // 128x128 window/taskbar PNG
+	WindowActive []byte // 128x128 window/taskbar/Dock PNG
 
 	NavGroups      *mdui.SVG
 	NavGateways    *mdui.SVG
@@ -113,17 +109,13 @@ func NewStatusIcons() StatusIcons {
 
 	return StatusIcons{
 		ActiveSVG:            activeSVG,
-		ReconnectingSVG:      reconnSVG,
-		StandbySVG:           standbySVG,
 		Active:               rasterizeSVGToPNG(activeSVG, 64),
 		Reconnecting:         rasterizeSVGToPNG(reconnSVG, 64),
 		Standby:              rasterizeSVGToPNG(standbySVG, 64),
 		TemplateActive:       rasterizeSVGToPNG(tplActiveSVG, 64),
 		TemplateReconnecting: rasterizeSVGToPNG(tplReconnSVG, 64),
 		TemplateStandby:      rasterizeSVGToPNG(tplStandbySVG, 64),
-		WindowActive:       rasterizeSVGToPNG(activeSVG, 128),
-		WindowReconnecting: rasterizeSVGToPNG(reconnSVG, 128),
-		WindowStandby:      rasterizeSVGToPNG(standbySVG, 128),
+		WindowActive:         rasterizeSVGToPNG(activeSVG, 128),
 		NavGroups:          mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>`)),
 		NavGateways:        mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6.5" cy="6.5" r="1"/><circle cx="6.5" cy="17.5" r="1"/></svg>`)),
 		NavConnections:     mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14.5 14.5 0 0 1 0 18"/><path d="M12 3a14.5 14.5 0 0 0 0 18"/></svg>`)),
@@ -139,17 +131,6 @@ func NewStatusIcons() StatusIcons {
 		ActPlay:            mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polygon points="6 4 20 12 6 20 6 4"/></svg>`)),
 		ActClose:           mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`)),
 		ActChevronRight:    mdui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><polyline points="9 6 15 12 9 18"/></svg>`)),
-	}
-}
-
-func (s StatusIcons) SVGFor(h model.HealthState) *mdui.SVG {
-	switch h {
-	case model.HealthActive:
-		return s.ActiveSVG
-	case model.HealthReconnecting:
-		return s.ReconnectingSVG
-	default:
-		return s.StandbySVG
 	}
 }
 
@@ -185,22 +166,17 @@ func (s StatusIcons) TrayFor(h model.HealthState) []byte {
 	return s.For(h)
 }
 
-func (s StatusIcons) WindowFor(h model.HealthState) []byte {
-	switch h {
-	case model.HealthActive:
-		return s.WindowActive
-	case model.HealthReconnecting:
-		return s.WindowReconnecting
-	default:
-		return s.WindowStandby
-	}
+// BuildBrandPNG renders the Emerald Green Portal Gate brand SVG into a square PNG of size x size pixels.
+func BuildBrandPNG(size int) []byte {
+	svg := mdui.MustParseSVG([]byte(PortalGateSVG("#34D399", "#059669")))
+	return rasterizeSVGToPNG(svg, size)
 }
 
-// BuildBrandICO encodes a multi-resolution Windows .ico (16, 32, 48, 64, 256 px PNG entries)
+// BuildBrandICO encodes a multi-resolution Windows .ico (16, 24, 32, 48, 64, 128, 256 px PNG entries)
 // from the Emerald Green Portal Gate brand SVG.
 func BuildBrandICO() []byte {
 	svg := mdui.MustParseSVG([]byte(PortalGateSVG("#34D399", "#059669")))
-	sizes := []int{16, 32, 48, 64, 256}
+	sizes := []int{16, 24, 32, 48, 64, 128, 256}
 	pngs := make([][]byte, len(sizes))
 	for i, sz := range sizes {
 		pngs[i] = rasterizeSVGToPNG(svg, sz)
@@ -232,6 +208,50 @@ func BuildBrandICO() []byte {
 		buf.Write(p)
 	}
 	return buf.Bytes()
+}
+
+// BuildBrandICNS encodes a multi-resolution macOS .icns archive from the vector brand SVG.
+// It intentionally omits legacy icp4/icp5 entries (which macOS IconServices misreads as raw ARGB
+// when holding PNG payloads) and supplies crisp ic11..ic10 PNG entries scaled cleanly by macOS.
+func BuildBrandICNS() []byte {
+	svg := mdui.MustParseSVG([]byte(PortalGateSVG("#34D399", "#059669")))
+	rendered := map[int][]byte{}
+	getPNG := func(sz int) []byte {
+		if b, ok := rendered[sz]; ok {
+			return b
+		}
+		b := rasterizeSVGToPNG(svg, sz)
+		rendered[sz] = b
+		return b
+	}
+
+	entries := []struct {
+		kind string
+		size int
+	}{
+		{"ic11", 32},   // 16x16@2x
+		{"ic12", 64},   // 32x32@2x
+		{"ic07", 128},  // 128x128
+		{"ic13", 256},  // 128x128@2x
+		{"ic08", 256},  // 256x256
+		{"ic14", 512},  // 256x256@2x
+		{"ic09", 512},  // 512x512
+		{"ic10", 1024}, // 512x512@2x
+	}
+
+	var body bytes.Buffer
+	for _, e := range entries {
+		p := getPNG(e.size)
+		body.WriteString(e.kind)
+		_ = binary.Write(&body, binary.BigEndian, uint32(len(p)+8))
+		body.Write(p)
+	}
+
+	var out bytes.Buffer
+	out.WriteString("icns")
+	_ = binary.Write(&out, binary.BigEndian, uint32(body.Len()+8))
+	out.Write(body.Bytes())
+	return out.Bytes()
 }
 
 func rasterizeSVGToPNG(svg *mdui.SVG, size int) []byte {

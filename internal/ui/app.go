@@ -9,6 +9,7 @@ import (
 	"github.com/d0rvin/hushgate/internal/i18n"
 	"github.com/d0rvin/hushgate/internal/model"
 	"github.com/d0rvin/hushgate/internal/tunnel"
+	"github.com/d0rvin/hushgate/internal/version"
 	"github.com/egoist/mygo"
 	mdui "github.com/egoist/mygo/ui"
 )
@@ -18,8 +19,6 @@ const (
 	mainWindowHeight    = 580
 	mainWindowMinWidth  = 760
 	mainWindowMinHeight = 500
-	popoverWidth        = 316
-	popoverHeight       = 380
 )
 
 // palette derives soft, layered elevation surfaces inspired by modern macOS / Clash Verge
@@ -60,8 +59,8 @@ func makePalette(th *mdui.Theme) palette {
 	}
 }
 
-// App owns the MyGo native UI state, resizable main window, status-colored tray icon,
-// and tray-anchored Popover flyout. All networking stays strictly inside tunnel.Engine.
+// App owns the MyGo native UI state, resizable main window, and status-colored tray icon
+// with native context menu. All networking stays strictly inside tunnel.Engine.
 type App struct {
 	engine *tunnel.Engine
 	icons  StatusIcons
@@ -72,20 +71,18 @@ type App struct {
 	lastHealth model.HealthState
 
 	mainWin *mygo.Window
-	flyout  *mygo.Window
 	tray    *mygo.Tray
 
 	// Pure UI state (mutated on the UI thread).
-	activeTab            string  // "groups" | "gateways" | "connections" | "logs" | "settings"
-	tabDir               float32 // +1 moving down sidebar, -1 moving up
-	searchQuery          string
-	expandedGroups       map[string]bool
-	popoverExpandedGroup string
-	connTabIdx           int     // 0=active, 1=closed
-	connTabDir           float32 // +1 active->closed, -1 closed->active
-	connFilter           string
+	activeTab      string  // "groups" | "gateways" | "connections" | "logs" | "settings"
+	tabDir         float32 // +1 moving down sidebar, -1 moving up
+	searchQuery    string
+	expandedGroups map[string]bool
+	connTabIdx     int     // 0=active, 1=closed
+	connTabDir     float32 // +1 active->closed, -1 closed->active
+	connFilter     string
 
-	// Toast banner (shown in both main window and tray popover).
+	// Toast banner shown in the main window.
 	toastMsg   string
 	toastUntil time.Time
 
@@ -118,17 +115,37 @@ type App struct {
 	ruleFormErr         string
 
 	// Gateway modal state (create & edit).
-	gwModalOpen     bool
-	gwEditID        string
-	gwFormName      string
-	gwFormURI       string
-	gwFormNameDirty bool
-	gwFormURIDirty  bool
-	gwFormSubmitted bool
-	gwFormErr       string
+	gwModalOpen       bool
+	gwEditID          string
+	gwFormName        string
+	gwFormAddr        string
+	gwFormCode        string
+	gwFormTLS         bool
+	gwFormTLSInsecure bool
+	gwFormNameDirty   bool
+	gwFormAddrDirty   bool
+	gwFormCodeDirty   bool
+	gwFormTLSDirty    bool
+	gwFormSubmitted   bool
+	gwFormErr         string
+	gwCmdCopiedUntil  time.Time
 
 	// Server deploy command modal.
 	serverCmdOpen bool
+
+	// Advanced settings collapsible card state.
+	advSettingsOpen      bool
+	advSettingsLoaded    bool
+	advHandshakeSec      string
+	advKeepAliveSec      string
+	advMaxBackoffSec     string
+	advReconnectGraceSec string
+	advDialTimeoutSec    string
+	advProbeIntervalSec  string
+	advUDPIdleSec        string
+	advFormDirty         [7]bool
+	advFormSubmitted     bool
+	advFormErr           string
 
 	// OS launch at login cached toggle & anti-throttling release handle.
 	openAtLogin        bool
@@ -159,7 +176,7 @@ func NewApp(engine *tunnel.Engine) *App {
 // Run initializes MyGo windows, tray icon, OS wake/network bridges, and runs the UI event loop.
 func (a *App) Run() error {
 	mygo.App.SetName("HushGate")
-	mygo.App.SetVersion("0.1.0")
+	mygo.App.SetVersion(version.GetCleanVersion())
 
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
@@ -214,7 +231,8 @@ func (a *App) setupTrayAndWindows() {
 		Hidden:    mygo.App.WasOpenedAtLogin(),
 		Content:   mdui.View(a.viewMainWindow),
 	})
-	_ = a.mainWin.SetIcon(a.icons.WindowFor(a.lastHealth))
+	_ = mygo.App.Dock.SetIcon(a.icons.WindowActive)
+	_ = a.mainWin.SetIcon(a.icons.WindowActive)
 	a.mainWin.OnClose(func(e *mygo.CloseEvent) {
 		if a.quitting.Load() {
 			return
@@ -259,49 +277,14 @@ func (a *App) setupTrayAndWindows() {
 	if err == nil {
 		a.tray = tray
 		tray.OnRightClick(func() {
-			if a.flyout != nil && a.flyout.IsVisible() {
-				a.flyout.Hide()
-			}
 			a.syncTrayMenuLabels(trayMenu)
 			tray.SetMenu(trayMenu)
 			tray.PopUpMenu()
 			tray.SetMenu(nil)
 		})
 
-		a.flyout = mygo.NewFlyout(mygo.FlyoutOptions{
-			Tray:         tray,
-			Placement:    mygo.PlacementBottom,
-			Gap:          6,
-			Width:        popoverWidth,
-			Height:       popoverHeight,
-			Focusable:    true,
-			Hidden:       true,
-			Shadow:       true,
-			Popover:      false,
-			CornerRadius: 12,
-			Content:      mdui.View(a.viewTrayPopover),
-		})
-		a.flyout.OnClose(func(e *mygo.CloseEvent) {
-			if a.quitting.Load() {
-				return
-			}
-			e.PreventDefault()
-			a.flyout.Hide()
-		})
-
 		tray.OnClick(func() {
-			if a.flyout == nil {
-				a.showMainWindow()
-				return
-			}
-			if a.flyout.IsVisible() {
-				a.flyout.Hide()
-			} else {
-				// Re-anchor against the current tray icon bounds before showing
-				// (menu bar items can shift or be clicked on another display).
-				a.flyout.SetAnchor(mygo.Rectangle{})
-				a.flyout.Show()
-			}
+			a.showMainWindow()
 		})
 	}
 }
@@ -350,9 +333,6 @@ func (a *App) refreshFromEngine() {
 	if a.tray != nil {
 		if snap.Health != prevHealth {
 			_ = a.tray.SetIcon(a.icons.TrayFor(snap.Health), a.icons.TrayIsTemplate())
-			if a.mainWin != nil {
-				_ = a.mainWin.SetIcon(a.icons.WindowFor(snap.Health))
-			}
 		}
 		a.tray.SetToolTip(a.trayTooltip(snap))
 	}
@@ -458,9 +438,6 @@ func (a *App) repaintAll() {
 	if a.mainWin != nil {
 		a.mainWin.Update(func() {})
 	}
-	if a.flyout != nil {
-		a.flyout.Update(func() {})
-	}
 }
 
 func (a *App) trayTooltip(s model.Snapshot) string {
@@ -525,19 +502,10 @@ func (a *App) copyToClipboard(text, label string) {
 }
 
 func (a *App) showMainWindow() {
-	if a.flyout != nil && a.flyout.IsVisible() {
-		a.flyout.Hide()
-	}
 	if a.mainWin != nil {
 		a.mainWin.Show()
 		a.mainWin.Focus()
 	}
-}
-
-func (a *App) showMainWindowOnTab(tab string) {
-	a.setActiveTab(tab)
-	a.showMainWindow()
-	a.repaintAll()
 }
 
 func (a *App) quitApp() {
@@ -568,9 +536,9 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 		// Left Pure Navigation Sidebar (Crisp white in light mode, distinct from cool gray canvas)
 		mdui.Column(c).Width(188).FillHeight().Background(pal.sidebarBg).Padding(16, 14).Justify(mdui.SpaceBetween).Children(func() {
 			mdui.Column(c).Gap(16).FillWidth().Children(func() {
-				// Brand Row with Vector Portal Gate Logo
+				// Brand Row with Vector Portal Gate Logo (always emerald green brand icon)
 				mdui.Row(c).Gap(10).AlignItems(mdui.Center).Padding(2, 4).Children(func() {
-					mdui.Image(c, a.icons.SVGFor(snap.Health)).Size(32, 32)
+					mdui.Image(c, a.icons.ActiveSVG).Size(32, 32)
 					mdui.Column(c).Gap(1).Children(func() {
 						mdui.Text(c, "HushGate").FontSize(14).Bold().TextColor(th.Text)
 						mdui.Text(c, a.tr("app.subtitle")).FontSize(11).TextColor(th.TextMuted)
@@ -675,16 +643,25 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 	})
 
 	// Modals
-	a.renderGroupModal(c, snap, pal)
-	a.renderRuleModal(c, snap, pal)
+	a.renderGroupModal(c, snap)
+	a.renderRuleModal(c, snap)
 	a.renderGatewayModal(c, snap, pal)
 	a.renderServerCmdModal(c, pal)
 
 	// Floating Copy/Status Toast
 	if a.toastMsg != "" && time.Now().Before(a.toastUntil) {
+		toastBg := th.Inverse
+		if toastBg.A == 0 {
+			toastBg = th.Text
+		}
+		toastFg := th.InverseText
+		if toastFg.A == 0 {
+			toastFg = th.Background
+		}
 		mdui.Overlay(c, func() {
-			mdui.Box(c).Key("main-toast").Absolute().Right(20).Bottom(18).Padding(8, 14).Radius(10).
-				Background(th.Inverse).Shadow(0, 4, 12, 0, pal.cardShadow).
+			mdui.Row(c).Key("main-toast").Absolute().Right(20).Bottom(18).Padding(8, 14).Radius(10).
+				Gap(7).AlignItems(mdui.Center).Background(toastBg).Shadow(0, 4, 14, 0, mdui.RGBA(0, 0, 0, 0.22)).
+				PassThrough().
 				Transition(mdui.ElementTransition{
 					Duration:     160 * time.Millisecond,
 					Ease:         mdui.EaseOut,
@@ -692,7 +669,8 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 					Enter:        &mdui.Motion{Y: 8, Opacity: 0},
 					Exit:         &mdui.Motion{Y: 6, Opacity: 0},
 				}).Children(func() {
-				mdui.Text(c, a.toastMsg).FontSize(12).TextColor(th.InverseText)
+				mdui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(th.Success)
+				mdui.Text(c, a.toastMsg).FontSize(12).Bold().TextColor(toastFg).NoWrap()
 			})
 		})
 	}
@@ -754,8 +732,8 @@ func animatedModal(c *mdui.Context, key string, open *bool, fn func()) {
 			Enter:        &mdui.Motion{Opacity: 0},
 			Exit:         &mdui.Motion{Opacity: 0},
 		})
-		panel.Key("modal-panel-"+key).Padding(th.Space(5)).Gap(th.Space(3)).Radius(th.Space(2.5)).
-			Background(th.Background).MaxWidth(w-th.Space(10)).MaxHeight(h-th.Space(10)).
+		panel.Key("modal-panel-"+key).Padding(18).Gap(th.Space(3)).Radius(th.Space(2.5)).
+			Background(th.Background).MaxWidth(w-th.Space(8)).MaxHeight(h-th.Space(8)).
 			Shadow(0, 10, 30, 0, mdui.RGBA(0, 0, 0, 0.3)).Transition(mdui.ElementTransition{
 			Duration: 170 * time.Millisecond,
 			Ease:     mdui.EaseOut,
@@ -791,23 +769,16 @@ func chevronBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, open 
 }
 
 // iconBtn renders a clean borderless icon button with subtle hover tint and tooltip.
-func iconBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, tip string, tint mdui.Color) bool {
+func iconBtn(c *mdui.Context, key string, size float32, icon *mdui.SVG, tip string) bool {
 	th := c.Theme()
 	fg := th.TextMuted
-	if tint.A > 0 {
-		fg = tint
-	}
 	el := mdui.Box(c).Key(key).Size(size, size).Radius(7).Center().Cursor(mdui.CursorPointer)
 	if tip != "" {
 		el.Tooltip(tip)
 	}
 	if el.Hovered() {
-		if tint.A > 0 {
-			el.Background(tint.Alpha(0.14))
-		} else {
-			el.Background(th.Text.Alpha(0.07))
-			fg = th.Text
-		}
+		el.Background(th.Text.Alpha(0.07))
+		fg = th.Text
 	}
 	el.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
 	iconSize := size * 0.54

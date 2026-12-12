@@ -264,16 +264,17 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 		// Col 4: Rule → Gateway + Live Duration OR Friendly Error / Close Time
 		mdui.Column(c).Grow(2).MinWidth(140).PaddingLeft(10).Gap(3).Clip().Tooltip(chainTip).Children(func() {
 			mdui.Text(c, chain).FontSize(12).TextColor(th.Text).FillWidth().SingleLine()
-			if item.Error != "" {
+			switch {
+			case item.Error != "":
 				errMsg := a.friendlyNetError(item.Error)
 				mdui.Text(c, errMsg).FontSize(11).TextColor(th.Danger).Tooltip(errMsg).FillWidth().SingleLine()
-			} else if isActive {
+			case isActive:
 				dur := now.Sub(item.StartedAt)
 				mdui.Row(c).FillWidth().MinWidth(0).Gap(5).AlignItems(mdui.Center).Children(func() {
 					mdui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(th.Success)
 					mdui.Text(c, a.tr("conns.connected_for")+" "+formatShortDuration(dur)).FontSize(11).TextColor(th.TextMuted).Grow(1).MinWidth(0).SingleLine()
 				})
-			} else {
+			default:
 				dur := item.ClosedAt.Sub(item.StartedAt)
 				mdui.Text(c, fmt.Sprintf("%s · %s", item.ClosedAt.Format("15:04:05"), formatShortDuration(dur))).
 					FontSize(11).TextColor(th.TextMuted).FillWidth().SingleLine()
@@ -283,7 +284,7 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 		// Col 5: Close button (active) or Status indicator (closed)
 		mdui.Box(c).Width(26).Shrink(0).Center().Children(func() {
 			if isActive {
-				if iconBtn(c, fmt.Sprintf("cls-%d", item.ID), 24, a.icons.ActClose, a.tr("conns.close_one"), mdui.Color{}) {
+				if iconBtn(c, fmt.Sprintf("cls-%d", item.ID), 24, a.icons.ActClose, a.tr("conns.close_one")) {
 					a.engine.CloseConn(item.ID)
 					a.refreshConnections()
 				}

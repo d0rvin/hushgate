@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d0rvin/hushgate/internal/cert"
 	"github.com/d0rvin/hushgate/internal/model"
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
 	"github.com/d0rvin/hushgate/internal/tunnel"
 )
@@ -34,7 +34,7 @@ func TestTCPDataIntegrityLargeStreamSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen target: %v", err)
 	}
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 
 	srvRecvHashCh := make(chan string, 1)
 	srvSendHashCh := make(chan string, 1)
@@ -46,7 +46,7 @@ func TestTCPDataIntegrityLargeStreamSHA256(t *testing.T) {
 			srvErrCh <- err
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -97,13 +97,13 @@ func TestTCPDataIntegrityLargeStreamSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	conn, err := net.DialTimeout("tcp", tcpLn.Addr(), 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial local: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	var clientSendHash, clientRecvHash string
 	var wg sync.WaitGroup
@@ -185,7 +185,7 @@ func TestTCPHighConcurrencyMultiplexStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen target: %v", err)
 	}
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 
 	// Echo server that buffers entire request until CloseWrite EOF, then echoes back.
 	go func() {
@@ -195,7 +195,7 @@ func TestTCPHighConcurrencyMultiplexStorm(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				data, err := io.ReadAll(conn)
 				if err != nil {
 					return
@@ -209,7 +209,7 @@ func TestTCPHighConcurrencyMultiplexStorm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	const numStreams = 64
 	var wg sync.WaitGroup
@@ -230,7 +230,7 @@ func TestTCPHighConcurrencyMultiplexStorm(t *testing.T) {
 				errCh <- fmt.Errorf("stream %d dial: %w", idx, err)
 				return
 			}
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 
 			if _, err := c.Write(payload); err != nil {
 				errCh <- fmt.Errorf("stream %d write: %w", idx, err)
@@ -276,14 +276,14 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 
 	// Target 1: Server sends banner + CloseWrite immediately, then reads 64 KiB from client!
 	revLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer revLn.Close()
+	defer func() { _ = revLn.Close() }()
 	revGotCh := make(chan [32]byte, 1)
 	go func() {
 		c, err := revLn.Accept()
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		_, _ = c.Write([]byte("BANNER-READY"))
 		_ = c.(*net.TCPConn).CloseWrite()
 		data, err := io.ReadAll(c)
@@ -296,7 +296,7 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener rev: %v", err)
 	}
-	defer revLocal.Close()
+	defer func() { _ = revLocal.Close() }()
 
 	rc, err := net.DialTimeout("tcp", revLocal.Addr(), 3*time.Second)
 	if err != nil {
@@ -324,7 +324,7 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 
 	// Target 2: Delayed echo + RST storm isolation.
 	echoLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer echoLn.Close()
+	defer func() { _ = echoLn.Close() }()
 	go func() {
 		for {
 			c, err := echoLn.Accept()
@@ -332,7 +332,7 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				data, err := io.ReadAll(conn)
 				if err != nil || len(data) == 0 {
 					return
@@ -347,7 +347,7 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartTCPListener echo: %v", err)
 	}
-	defer echoLocal.Close()
+	defer func() { _ = echoLocal.Close() }()
 
 	// Fire 15 abrupt RST / zero-byte connections alongside a healthy 512 KiB delayed-echo stream.
 	var wg sync.WaitGroup
@@ -372,7 +372,7 @@ func TestTCPReverseHalfCloseAndRSTIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial healthy: %v", err)
 	}
-	defer hc.Close()
+	defer func() { _ = hc.Close() }()
 	if _, err := hc.Write(healthyPayload); err != nil {
 		t.Fatalf("write healthy: %v", err)
 	}
@@ -394,7 +394,7 @@ func TestUDPStressBoundaryAndNoCrossTalk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen remote udp: %v", err)
 	}
-	defer remoteUDP.Close()
+	defer func() { _ = remoteUDP.Close() }()
 	_ = remoteUDP.SetReadBuffer(4 * 1024 * 1024)
 	_ = remoteUDP.SetWriteBuffer(4 * 1024 * 1024)
 
@@ -417,7 +417,7 @@ func TestUDPStressBoundaryAndNoCrossTalk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartUDPListener: %v", err)
 	}
-	defer udpLn.Close()
+	defer func() { _ = udpLn.Close() }()
 
 	const numClients = 24
 	// Test extreme boundary sizes: 1B, 64B, 512B, 1400B, 8192B, 32768B!
@@ -436,7 +436,7 @@ func TestUDPStressBoundaryAndNoCrossTalk(t *testing.T) {
 				errCh <- fmt.Errorf("client %d dial: %w", cid, err)
 				return
 			}
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 
 			rxBuf := make([]byte, 65535)
 			for round := 0; round < 3; round++ {
@@ -479,7 +479,7 @@ func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
 	sess := startConnectedGateway(t, srvAddr, id)
 
 	remoteUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	defer remoteUDP.Close()
+	defer func() { _ = remoteUDP.Close() }()
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -499,7 +499,7 @@ func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartUDPListener: %v", err)
 	}
-	defer udpLn.Close()
+	defer func() { _ = udpLn.Close() }()
 
 	// Blast 25 distinct UDP sockets (> MaxSessions=8) to exercise LRU eviction cleanly.
 	buf := make([]byte, 256)
@@ -523,7 +523,7 @@ func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
 
 	// Verify fresh traffic still works cleanly after full idle sweep.
 	c, _ := net.Dial("udp", udpLn.Addr())
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_, _ = c.Write([]byte("post-sweep-ok"))
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, err := c.Read(buf)
@@ -539,14 +539,14 @@ func TestDualProtocolSamePortEngine(t *testing.T) {
 
 	// Pick a free local port that works for both TCP and UDP target + local listener.
 	tcpTarget, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer tcpTarget.Close()
+	defer func() { _ = tcpTarget.Close() }()
 	targetPort := tcpTarget.Addr().(*net.TCPAddr).Port
 
 	udpTarget, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: targetPort})
 	if err != nil {
 		t.Skipf("could not bind matching UDP port %d for dual-protocol target: %v", targetPort, err)
 	}
-	defer udpTarget.Close()
+	defer func() { _ = udpTarget.Close() }()
 
 	go func() {
 		for {
@@ -555,7 +555,7 @@ func TestDualProtocolSamePortEngine(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
@@ -578,8 +578,8 @@ func TestDualProtocolSamePortEngine(t *testing.T) {
 
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID: "gw-dual", Name: "Dual GW", Endpoint: srvAddr, Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-dual", Name: "Dual GW", TLS: false, Endpoint: srvAddr, Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID: "grp-dual", Name: "DNS Dual", GatewayID: "gw-dual", Enabled: true,
@@ -627,7 +627,7 @@ func TestDualProtocolSamePortEngine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dual UDP dial: %v", err)
 	}
-	defer uc.Close()
+	defer func() { _ = uc.Close() }()
 	_, _ = uc.Write([]byte("dual-udp-payload"))
 	_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
 	ubuf := make([]byte, 64)
@@ -676,7 +676,7 @@ func TestChaosRepeatedReconnectsAndGoroutineLeaks(t *testing.T) {
 	sess := startConnectedGateway(t, srvAddr, id)
 
 	tcpTarget, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer tcpTarget.Close()
+	defer func() { _ = tcpTarget.Close() }()
 	go func() {
 		for {
 			c, err := tcpTarget.Accept()
@@ -684,7 +684,7 @@ func TestChaosRepeatedReconnectsAndGoroutineLeaks(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
@@ -731,11 +731,11 @@ func TestChaosRepeatedReconnectsAndGoroutineLeaks(t *testing.T) {
 // --- Performance Benchmarks ---
 
 func BenchmarkTCPThroughput(b *testing.B) {
-	_, id, srvAddr := startTestServerBench(b)
+	id, srvAddr := startTestServerBench(b)
 	sess := startConnectedGatewayBench(b, srvAddr, id)
 
 	targetLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go func() {
 		for {
 			c, err := targetLn.Accept()
@@ -743,7 +743,7 @@ func BenchmarkTCPThroughput(b *testing.B) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = io.Copy(io.Discard, conn)
 			}(c)
 		}
@@ -753,13 +753,13 @@ func BenchmarkTCPThroughput(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	conn, err := net.Dial("tcp", tcpLn.Addr())
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	const chunkSize = 1024 * 1024 // 1 MiB
 	buf := bytes.Repeat([]byte("A"), chunkSize)
@@ -774,11 +774,11 @@ func BenchmarkTCPThroughput(b *testing.B) {
 }
 
 func BenchmarkTCPLatencyPingPong(b *testing.B) {
-	_, id, srvAddr := startTestServerBench(b)
+	id, srvAddr := startTestServerBench(b)
 	sess := startConnectedGatewayBench(b, srvAddr, id)
 
 	targetLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go func() {
 		for {
 			c, err := targetLn.Accept()
@@ -786,7 +786,7 @@ func BenchmarkTCPLatencyPingPong(b *testing.B) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				buf := make([]byte, 64)
 				for {
 					n, err := conn.Read(buf)
@@ -802,13 +802,13 @@ func BenchmarkTCPLatencyPingPong(b *testing.B) {
 	}()
 
 	tcpLn, _ := tunnel.StartTCPListener("127.0.0.1:0", targetLn.Addr().String(), sess)
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	conn, err := net.Dial("tcp", tcpLn.Addr())
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	ping := bytes.Repeat([]byte("P"), 64)
 	pong := make([]byte, 64)
@@ -825,11 +825,11 @@ func BenchmarkTCPLatencyPingPong(b *testing.B) {
 }
 
 func BenchmarkUDPDatagramRTT(b *testing.B) {
-	_, id, srvAddr := startTestServerBench(b)
+	id, srvAddr := startTestServerBench(b)
 	sess := startConnectedGatewayBench(b, srvAddr, id)
 
 	remoteUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	defer remoteUDP.Close()
+	defer func() { _ = remoteUDP.Close() }()
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -845,13 +845,13 @@ func BenchmarkUDPDatagramRTT(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer udpLn.Close()
+	defer func() { _ = udpLn.Close() }()
 
 	conn, err := net.Dial("udp", udpLn.Addr())
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	payload := bytes.Repeat([]byte("U"), 512)
 	rx := make([]byte, 2048)
@@ -902,9 +902,9 @@ func fillPseudoRandom(rng *rand.Rand, b []byte) {
 	}
 }
 
-func startTestServerBench(b *testing.B) (*tunnel.Server, *cert.Identity, string) {
+func startTestServerBench(b *testing.B) (*noise.Identity, string) {
 	b.Helper()
-	id, tlsCert, err := cert.Generate()
+	id, err := noise.Generate()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -912,7 +912,7 @@ func startTestServerBench(b *testing.B) (*tunnel.Server, *cert.Identity, string)
 		ListenAddr: "127.0.0.1:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  5 * time.Second,
 	})
 	addr, err := srv.Start()
@@ -924,14 +924,14 @@ func startTestServerBench(b *testing.B) (*tunnel.Server, *cert.Identity, string)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	})
-	return srv, id, addr.String()
+	return id, addr.String()
 }
 
-func startConnectedGatewayBench(b *testing.B, endpoint string, id *cert.Identity) *tunnel.GatewaySession {
+func startConnectedGatewayBench(b *testing.B, endpoint string, id *noise.Identity) *tunnel.GatewaySession {
 	b.Helper()
 	sess, err := tunnel.NewGatewaySession(model.GatewayConfig{
-		ID: "gw-bench", Name: "Bench GW", Endpoint: endpoint, Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-bench", Name: "Bench GW", TLS: false, Endpoint: endpoint, Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}, tunnel.SessionOptions{
 		KeepAlive:      5 * time.Second,
 		MinBackoff:     50 * time.Millisecond,

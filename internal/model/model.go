@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,25 +29,37 @@ func (p Protocol) HasUDP() bool {
 	return p == ProtoUDP || p == ProtoBoth
 }
 
-// GatewayConfig defines a zero-config HushGate WSS relay endpoint.
+// GatewayConfig defines a zero-config HushGate WS/WSS relay endpoint.
 type GatewayConfig struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
-	Endpoint    string `json:"endpoint"`    // host:port, e.g. jump.corp.internal:8443
-	Path        string `json:"path"`        // WebSocket path, e.g. /ws
-	Fingerprint string `json:"fingerprint"` // sha256:<64hex>
-	Token       string `json:"token"`       // bearer token
+	TLS         bool   `json:"tls"`                    // false = ws:// direct, true = wss:// over outer TLS
+	TLSInsecure bool   `json:"tls_insecure,omitempty"` // skip outer TLS certificate verification (for self-signed certs)
+	Endpoint    string `json:"endpoint"`               // host[:port], e.g. jump.corp.internal:8443 or tunnel.example.com
+	Path        string `json:"path"`                   // WebSocket path, e.g. /ws
+	PublicKey   string `json:"public_key"`             // 66-char base64url P-384 compressed public key
+	Token       string `json:"token"`                  // 256-bit pre-shared token
 }
 
-func (g GatewayConfig) WSSURL() string {
-	p := g.Path
+// IsLegacyV1 reports whether this gateway entry was saved by v1 (lacks a v2 Noise public key).
+func (g GatewayConfig) IsLegacyV1() bool {
+	return strings.TrimSpace(g.PublicKey) == ""
+}
+
+// WSURL returns the resolved WebSocket dial URL (wss:// when TLS is enabled, ws:// otherwise).
+func (g GatewayConfig) WSURL() string {
+	p := strings.TrimSpace(g.Path)
 	if p == "" {
 		p = "/ws"
 	}
 	if p[0] != '/' {
 		p = "/" + p
 	}
-	return "wss://" + g.Endpoint + p
+	scheme := "ws://"
+	if g.TLS {
+		scheme = "wss://"
+	}
+	return scheme + strings.TrimSpace(g.Endpoint) + p
 }
 
 // RuleConfig maps a local port to a remote address reachable from the gateway.
@@ -111,20 +124,119 @@ type GroupConfig struct {
 	Rules     []RuleConfig `json:"rules"`
 }
 
-// Settings stores user preferences.
+const (
+	DefaultHandshakeTimeoutSec = 8
+	MinHandshakeTimeoutSec     = 3
+	MaxHandshakeTimeoutSec     = 60
+
+	DefaultKeepAliveSec = 5
+	MinKeepAliveSec     = 3
+	MaxKeepAliveSec     = 60
+
+	DefaultMaxBackoffSec = 15
+	MinMaxBackoffSec     = 5
+	MaxMaxBackoffSec     = 120
+
+	DefaultReconnectGraceSec = 4
+	MinReconnectGraceSec     = 1
+	MaxReconnectGraceSec     = 30
+
+	DefaultDialTimeoutSec = 15
+	MinDialTimeoutSec     = 3
+	MaxDialTimeoutSec     = 60
+
+	DefaultProbeIntervalSec = 30
+	MinProbeIntervalSec     = 10
+	MaxProbeIntervalSec     = 300
+
+	DefaultUDPIdleTimeoutSec = 30
+	MinUDPIdleTimeoutSec     = 10
+	MaxUDPIdleTimeoutSec     = 600
+)
+
+// Settings stores user preferences and client-side connection tuning parameters.
 type Settings struct {
-	Language         string `json:"language"`           // "zh" or "en"
-	AllowLAN         bool   `json:"allow_lan"`          // false=127.0.0.1+[::1], true=dual-stack :port (0.0.0.0+[::])
-	KeepAliveSec     int    `json:"keepalive_sec"`      // default 5
-	ProbeIntervalSec int    `json:"probe_interval_sec"` // default 30
+	Language            string `json:"language"`                        // "zh" or "en"
+	AllowLAN            bool   `json:"allow_lan"`                       // false=127.0.0.1+[::1], true=dual-stack :port (0.0.0.0+[::])
+	HandshakeTimeoutSec int    `json:"handshake_timeout_sec,omitempty"` // default 8, range 3..60
+	KeepAliveSec        int    `json:"keepalive_sec"`                   // default 5, range 3..60
+	MaxBackoffSec       int    `json:"max_backoff_sec,omitempty"`       // default 15, range 5..120
+	ReconnectGraceSec   int    `json:"reconnect_grace_sec,omitempty"`   // default 4, range 1..30
+	DialTimeoutSec      int    `json:"dial_timeout_sec,omitempty"`      // default 15, range 3..60
+	ProbeIntervalSec    int    `json:"probe_interval_sec"`              // default 30, 0=disabled or 10..300
+	UDPIdleTimeoutSec   int    `json:"udp_idle_timeout_sec,omitempty"`  // default 30, range 10..600
 }
 
 func DefaultSettings() Settings {
 	return Settings{
-		Language:         "zh",
-		KeepAliveSec:     5,
-		ProbeIntervalSec: 30,
+		Language:            "zh",
+		HandshakeTimeoutSec: DefaultHandshakeTimeoutSec,
+		KeepAliveSec:        DefaultKeepAliveSec,
+		MaxBackoffSec:       DefaultMaxBackoffSec,
+		ReconnectGraceSec:   DefaultReconnectGraceSec,
+		DialTimeoutSec:      DefaultDialTimeoutSec,
+		ProbeIntervalSec:    DefaultProbeIntervalSec,
+		UDPIdleTimeoutSec:   DefaultUDPIdleTimeoutSec,
 	}
+}
+
+// Normalize clamps out-of-range values and fills zeroed fields with safe defaults
+// while preserving explicit ProbeIntervalSec == 0 (auto-probe disabled).
+func (s Settings) Normalize() Settings {
+	if s.Language != "en" && s.Language != "zh" {
+		s.Language = "zh"
+	}
+	s.HandshakeTimeoutSec = clampOrDefault(s.HandshakeTimeoutSec, DefaultHandshakeTimeoutSec, MinHandshakeTimeoutSec, MaxHandshakeTimeoutSec)
+	s.KeepAliveSec = clampOrDefault(s.KeepAliveSec, DefaultKeepAliveSec, MinKeepAliveSec, MaxKeepAliveSec)
+	s.MaxBackoffSec = clampOrDefault(s.MaxBackoffSec, DefaultMaxBackoffSec, MinMaxBackoffSec, MaxMaxBackoffSec)
+	s.ReconnectGraceSec = clampOrDefault(s.ReconnectGraceSec, DefaultReconnectGraceSec, MinReconnectGraceSec, MaxReconnectGraceSec)
+	s.DialTimeoutSec = clampOrDefault(s.DialTimeoutSec, DefaultDialTimeoutSec, MinDialTimeoutSec, MaxDialTimeoutSec)
+	if s.ProbeIntervalSec < 0 {
+		s.ProbeIntervalSec = DefaultProbeIntervalSec
+	} else if s.ProbeIntervalSec > 0 {
+		s.ProbeIntervalSec = clampOrDefault(s.ProbeIntervalSec, DefaultProbeIntervalSec, MinProbeIntervalSec, MaxProbeIntervalSec)
+	}
+	s.UDPIdleTimeoutSec = clampOrDefault(s.UDPIdleTimeoutSec, DefaultUDPIdleTimeoutSec, MinUDPIdleTimeoutSec, MaxUDPIdleTimeoutSec)
+	return s
+}
+
+// ValidateAdvanced strictly validates all 7 client-side connection parameters.
+func (s Settings) ValidateAdvanced() error {
+	if s.HandshakeTimeoutSec < MinHandshakeTimeoutSec || s.HandshakeTimeoutSec > MaxHandshakeTimeoutSec {
+		return fmt.Errorf("handshake timeout must be between %d and %d seconds", MinHandshakeTimeoutSec, MaxHandshakeTimeoutSec)
+	}
+	if s.KeepAliveSec < MinKeepAliveSec || s.KeepAliveSec > MaxKeepAliveSec {
+		return fmt.Errorf("keepalive interval must be between %d and %d seconds", MinKeepAliveSec, MaxKeepAliveSec)
+	}
+	if s.MaxBackoffSec < MinMaxBackoffSec || s.MaxBackoffSec > MaxMaxBackoffSec {
+		return fmt.Errorf("max reconnect backoff must be between %d and %d seconds", MinMaxBackoffSec, MaxMaxBackoffSec)
+	}
+	if s.ReconnectGraceSec < MinReconnectGraceSec || s.ReconnectGraceSec > MaxReconnectGraceSec {
+		return fmt.Errorf("reconnect grace must be between %d and %d seconds", MinReconnectGraceSec, MaxReconnectGraceSec)
+	}
+	if s.DialTimeoutSec < MinDialTimeoutSec || s.DialTimeoutSec > MaxDialTimeoutSec {
+		return fmt.Errorf("stream dial timeout must be between %d and %d seconds", MinDialTimeoutSec, MaxDialTimeoutSec)
+	}
+	if s.ProbeIntervalSec != 0 && (s.ProbeIntervalSec < MinProbeIntervalSec || s.ProbeIntervalSec > MaxProbeIntervalSec) {
+		return fmt.Errorf("probe interval must be 0 or between %d and %d seconds", MinProbeIntervalSec, MaxProbeIntervalSec)
+	}
+	if s.UDPIdleTimeoutSec < MinUDPIdleTimeoutSec || s.UDPIdleTimeoutSec > MaxUDPIdleTimeoutSec {
+		return fmt.Errorf("UDP idle timeout must be between %d and %d seconds", MinUDPIdleTimeoutSec, MaxUDPIdleTimeoutSec)
+	}
+	return nil
+}
+
+func clampOrDefault(v, def, minVal, maxVal int) int {
+	if v <= 0 {
+		return def
+	}
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
 }
 
 // AppConfig is the persisted root configuration.
@@ -171,7 +283,7 @@ const (
 	HealthActive       HealthState = "active"       // Green logo
 )
 
-// GatewayState represents the live lifecycle state of a single WSS gateway.
+// GatewayState represents the live lifecycle state of a single WS/WSS gateway.
 type GatewayState string
 
 const (
@@ -189,19 +301,17 @@ type GatewayStatus struct {
 	RTTMs         int          `json:"rtt_ms"`
 	ActiveStreams int          `json:"active_streams"`
 	LastError     string       `json:"last_error,omitempty"`
-	UpdatedAt     time.Time    `json:"updated_at"`
 }
 
 // RuleStatus holds runtime telemetry for one forwarding rule.
 type RuleStatus struct {
-	RuleID     string    `json:"rule_id"`
-	ListenAddr string    `json:"listen_addr"`
-	Listening  bool      `json:"listening"`
-	Probed     bool      `json:"probed"`
-	Reachable  bool      `json:"reachable"`
-	RTTMs      int       `json:"rtt_ms"`
-	LastError  string    `json:"last_error,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	RuleID     string `json:"rule_id"`
+	ListenAddr string `json:"listen_addr"`
+	Listening  bool   `json:"listening"`
+	Probed     bool   `json:"probed"`
+	Reachable  bool   `json:"reachable"`
+	RTTMs      int    `json:"rtt_ms"`
+	LastError  string `json:"last_error,omitempty"`
 }
 
 // LogEntry is a memory-only activity/self-healing event shown in the UI.
@@ -232,7 +342,6 @@ type ConnInfo struct {
 	DownloadSpeed int64     `json:"download_speed"`
 	StartedAt     time.Time `json:"started_at"`
 	ClosedAt      time.Time `json:"closed_at,omitempty"`
-	Closed        bool      `json:"closed"`
 	Error         string    `json:"error,omitempty"`
 }
 

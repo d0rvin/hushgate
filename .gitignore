@@ -1,5 +1,6 @@
 # Build outputs & generated binary resources
 dist/
+assets/
 *.syso
 *.exe~
 *.tmp

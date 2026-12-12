@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -121,28 +122,108 @@ func (a *App) validateRuleName(name string) string {
 	return ""
 }
 
-func (a *App) validatePairingInput(snap model.Snapshot, raw, editGWID string) (protocol.PairingInfo, string) {
+func (a *App) validateGatewayAddress(raw string) (endpoint, pathOverride, errMsg string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", a.tr("val.addr_req")
+	}
+	ep, pathOv, err := protocol.ParseGatewayAddress(s)
+	if err != nil {
+		return "", "", a.tr("val.addr_invalid")
+	}
+	return ep, pathOv, ""
+}
+
+func (a *App) validatePairingCode(raw string) (protocol.PairingInfo, string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return protocol.PairingInfo{}, a.tr("val.uri_req")
 	}
-	if !strings.HasPrefix(s, "hg://wss/") {
-		return protocol.PairingInfo{}, a.tr("val.uri_prefix")
-	}
-	info, err := protocol.ParsePairingURI(s)
+	info, err := protocol.ParsePairingCode(s)
 	if err != nil {
-		msg := err.Error()
-		if strings.Contains(msg, "endpoint") {
-			return protocol.PairingInfo{}, a.tr("val.uri_endpoint")
+		if errors.Is(err, protocol.ErrLegacyV1PairingURI) {
+			return protocol.PairingInfo{}, a.tr("val.uri_legacy_v1")
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "must start with hg_") {
+			return protocol.PairingInfo{}, a.tr("val.uri_prefix")
 		}
 		return protocol.PairingInfo{}, a.tr("val.uri_incomplete")
 	}
+	return info, ""
+}
+
+func (a *App) validateGatewayInput(snap model.Snapshot, addrRaw, codeRaw string, useTLS bool, editGWID string) (endpoint, wsPath string, info protocol.PairingInfo, addrErr, codeErr string) {
+	var pathOv string
+	endpoint, pathOv, addrErr = a.validateGatewayAddress(addrRaw)
+	info, codeErr = a.validatePairingCode(codeRaw)
+	if addrErr != "" || codeErr != "" {
+		return endpoint, "", info, addrErr, codeErr
+	}
+	wsPath = protocol.ResolvePairingPath(info.Path, pathOv)
+	wantKey := protocol.CanonicalKey(endpoint, wsPath, useTLS)
 	for _, gw := range snap.Config.Gateways {
-		if gw.ID != editGWID && strings.EqualFold(gw.Endpoint, info.Endpoint) && gw.Path == info.Path {
-			return protocol.PairingInfo{}, a.tr("val.gw_dup")
+		if gw.ID == editGWID || gw.IsLegacyV1() {
+			continue
+		}
+		if protocol.CanonicalKey(gw.Endpoint, gw.Path, gw.TLS) == wantKey {
+			return endpoint, wsPath, info, a.tr("val.gw_dup"), ""
 		}
 	}
-	return info, ""
+	return endpoint, wsPath, info, "", ""
+}
+
+func (a *App) validateSecondsField(raw string, minVal, maxVal int, allowZero bool) (int, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		if allowZero {
+			return 0, fmt.Sprintf(a.tr("val.sec_range_zero"), minVal, maxVal)
+		}
+		return 0, fmt.Sprintf(a.tr("val.sec_range"), minVal, maxVal)
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			if allowZero {
+				return 0, fmt.Sprintf(a.tr("val.sec_range_zero"), minVal, maxVal)
+			}
+			return 0, fmt.Sprintf(a.tr("val.sec_range"), minVal, maxVal)
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		if allowZero {
+			return 0, fmt.Sprintf(a.tr("val.sec_range_zero"), minVal, maxVal)
+		}
+		return 0, fmt.Sprintf(a.tr("val.sec_range"), minVal, maxVal)
+	}
+	if allowZero && n == 0 {
+		return 0, ""
+	}
+	if n < minVal || n > maxVal {
+		if allowZero {
+			return 0, fmt.Sprintf(a.tr("val.sec_range_zero"), minVal, maxVal)
+		}
+		return 0, fmt.Sprintf(a.tr("val.sec_range"), minVal, maxVal)
+	}
+	return n, ""
+}
+
+func (a *App) validateAdvancedSettingsForm(base model.Settings) (model.Settings, [7]string, bool) {
+	var errs [7]string
+	out := base
+	out.HandshakeTimeoutSec, errs[0] = a.validateSecondsField(a.advHandshakeSec, model.MinHandshakeTimeoutSec, model.MaxHandshakeTimeoutSec, false)
+	out.KeepAliveSec, errs[1] = a.validateSecondsField(a.advKeepAliveSec, model.MinKeepAliveSec, model.MaxKeepAliveSec, false)
+	out.MaxBackoffSec, errs[2] = a.validateSecondsField(a.advMaxBackoffSec, model.MinMaxBackoffSec, model.MaxMaxBackoffSec, false)
+	out.ReconnectGraceSec, errs[3] = a.validateSecondsField(a.advReconnectGraceSec, model.MinReconnectGraceSec, model.MaxReconnectGraceSec, false)
+	out.DialTimeoutSec, errs[4] = a.validateSecondsField(a.advDialTimeoutSec, model.MinDialTimeoutSec, model.MaxDialTimeoutSec, false)
+	out.ProbeIntervalSec, errs[5] = a.validateSecondsField(a.advProbeIntervalSec, model.MinProbeIntervalSec, model.MaxProbeIntervalSec, true)
+	out.UDPIdleTimeoutSec, errs[6] = a.validateSecondsField(a.advUDPIdleSec, model.MinUDPIdleTimeoutSec, model.MaxUDPIdleTimeoutSec, false)
+
+	for _, e := range errs {
+		if e != "" {
+			return out, errs, false
+		}
+	}
+	return out, errs, true
 }
 
 func isBindPermissionError(raw string) bool {
@@ -161,10 +242,10 @@ func (a *App) friendlyNetError(raw string) string {
 		return ""
 	}
 	switch {
-	case strings.Contains(s, "fingerprint mismatch") || strings.Contains(s, "bad certificate"):
-		return a.tr("err.cert_mismatch")
-	case strings.Contains(s, "404") || strings.Contains(s, "status 401") || strings.Contains(s, "status 403"):
-		return a.tr("err.auth_rejected")
+	case strings.Contains(s, "legacy v1"):
+		return a.tr("err.legacy_v1")
+	case strings.Contains(s, "x509:") || strings.Contains(s, "certificate") || strings.Contains(s, "tls:"):
+		return a.tr("err.tls_verify")
 	case strings.Contains(s, "allow-cidr") || strings.Contains(s, "denied by"):
 		return a.tr("err.acl_denied")
 	case isBindPermissionError(s):
@@ -173,10 +254,12 @@ func (a *App) friendlyNetError(raw string) string {
 		return a.tr("err.port_bind_busy")
 	case strings.Contains(s, "refused"):
 		return a.tr("err.conn_refused")
-	case strings.Contains(s, "timeout") || strings.Contains(s, "deadline exceeded"):
-		return a.tr("err.conn_timeout")
 	case strings.Contains(s, "no such host") || strings.Contains(s, "lookup"):
 		return a.tr("err.host_not_found")
+	case strings.Contains(s, "timeout") || strings.Contains(s, "deadline exceeded"):
+		return a.tr("err.conn_timeout")
+	case strings.Contains(s, "noise") || strings.Contains(s, "clock skew") || strings.Contains(s, "replay") || strings.Contains(s, "handshake") || strings.Contains(s, "404") || strings.Contains(s, "status 401") || strings.Contains(s, "status 403"):
+		return a.tr("err.handshake_failed")
 	default:
 		return a.tr("err.net_unreachable")
 	}

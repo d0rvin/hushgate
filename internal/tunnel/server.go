@@ -2,8 +2,9 @@ package tunnel
 
 import (
 	"context"
-	"crypto/subtle"
-	"crypto/tls"
+	"crypto/ecdh"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,33 +17,58 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/d0rvin/hushgate/internal/cert"
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
 	"github.com/hashicorp/yamux"
 )
 
-// ServerConfig configures the zero-config HushGate WSS relay server.
-type ServerConfig struct {
-	ListenAddr  string
-	Path        string // defaults to "/ws"
-	Token       string
-	TLSCert     tls.Certificate
-	Allowlist   *CIDRAllowlist
-	DialTimeout time.Duration // defaults to 15s
-	KeepAlive   time.Duration // defaults to 5s
-	UDPOptions  UDPOptions
-	Logger      *log.Logger
+const (
+	defaultMaxConcurrentHandshakes = 64
+	preAuthWSReadLimit             = 4096 // Msg 1 is 1259B; cap pre-auth WS frames
+)
+
+// wsCloseNowConn wraps websocket.NetConn so Close() immediately terminates the
+// underlying socket via CloseNow() instead of waiting up to 5 seconds for a
+// peer WebSocket close handshake, while still stopping NetConn's timers/contexts.
+type wsCloseNowConn struct {
+	net.Conn
+	ws *websocket.Conn
 }
 
-// Server accepts authenticated WSS connections, multiplexes them with Yamux, and
-// dynamically dials TCP/UDP targets requested by clients.
+func (c *wsCloseNowConn) Close() error {
+	err := c.ws.CloseNow()
+	_ = c.Conn.Close()
+	return err
+}
+
+// ServerConfig configures the HushGate v2 plain HTTP/WS + Noise relay server.
+type ServerConfig struct {
+	ListenAddr              string
+	Path                    string // defaults to "/ws"
+	Token                   string
+	NoiseKey                *ecdh.PrivateKey
+	Allowlist               *CIDRAllowlist
+	DialTimeout             time.Duration // defaults to 15s
+	KeepAlive               time.Duration // defaults to 5s
+	HandshakeTimeout        time.Duration // defaults to 10s
+	MaxClockSkew            time.Duration // defaults to noise.DefaultMaxClockSkew (5m)
+	MaxConcurrentHandshakes int           // defaults to 64
+	ReplayCache             *noise.ReplayCache
+	MaxNoiseFrames          uint64 // 0 = default (1<<32)
+	UDPOptions              UDPOptions
+	Logger                  *log.Logger
+}
+
+// Server accepts plain HTTP WebSocket upgrades, authenticates and encrypts them with
+// inner hybrid post-quantum Noise_NKpsk0_P384+MLKEM768_AESGCM_SHA512, multiplexes
+// streams with Yamux, and dynamically dials TCP/UDP targets requested by clients.
 type Server struct {
-	cfg        ServerConfig
-	httpServer *http.Server
-	listener   net.Listener
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	sessSeq    atomic.Int64
+	cfg          ServerConfig
+	httpServer   *http.Server
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	handshakeSem chan struct{}
+	sessSeq      atomic.Int64
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -58,93 +84,167 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.KeepAlive <= 0 {
 		cfg.KeepAlive = 5 * time.Second
 	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = noise.DefaultHandshakeTimeout
+	}
+	if cfg.MaxClockSkew <= 0 {
+		cfg.MaxClockSkew = noise.DefaultMaxClockSkew
+	}
+	if cfg.MaxConcurrentHandshakes <= 0 {
+		cfg.MaxConcurrentHandshakes = defaultMaxConcurrentHandshakes
+	}
+	if cfg.ReplayCache == nil {
+		replayTTL := max(noise.DefaultReplayTTL, 2*cfg.MaxClockSkew)
+		cfg.ReplayCache = noise.NewReplayCache(replayTTL, noise.DefaultReplayMaxEntries)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		cfg:          cfg,
+		baseCtx:      baseCtx,
+		baseCancel:   baseCancel,
+		handshakeSem: make(chan struct{}, cfg.MaxConcurrentHandshakes),
 	}
 	s.httpServer = &http.Server{
 		Handler:           s,
-		TLSConfig:         cert.ServerTLSConfig(cfg.TLSCert),
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
+	// Cancel hijacked handshakes/sessions right after http.Server closes its listener
+	// so reconnecting clients cannot race back into an already-shutting-down listener.
+	s.httpServer.RegisterOnShutdown(baseCancel)
 	return s
 }
 
-// Start binds the TLS listener and begins serving in the background.
+// Start binds the plain TCP listener and begins serving HTTP/WS in the background.
 func (s *Server) Start() (net.Addr, error) {
+	if s.cfg.NoiseKey == nil {
+		return nil, errors.New("server requires NoiseKey")
+	}
+	if s.cfg.NoiseKey.Curve() != ecdh.P384() {
+		return nil, errors.New("server NoiseKey must use P-384 curve")
+	}
+	if strings.TrimSpace(s.cfg.Token) == "" {
+		return nil, errors.New("server requires non-empty Token")
+	}
 	rawLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", s.cfg.ListenAddr, err)
 	}
-	tlsLn := tls.NewListener(rawLn, s.httpServer.TLSConfig)
-	s.listener = tlsLn
 	go func() {
-		if err := s.httpServer.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
+		if err := s.httpServer.Serve(rawLn); err != nil && err != http.ErrServerClosed {
 			s.cfg.Logger.Printf("server stopped with error: %v", err)
 		}
 	}()
-	return tlsLn.Addr(), nil
+	return rawLn.Addr(), nil
 }
 
-// Shutdown gracefully stops accepting new connections and cancels all active hijacked
-// WSS/Yamux sessions so backend sockets are closed cleanly.
+// Shutdown gracefully stops accepting new connections and cancels all active handshakes
+// and hijacked WS/Noise/Yamux sessions so backend sockets are closed cleanly.
 func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.httpServer.Shutdown(ctx)
 	s.baseCancel()
-	return s.httpServer.Shutdown(ctx)
+	return err
 }
 
-// ServeHTTP handles incoming HTTPS requests; non-WSS or unauthorized traffic gets a
-// stealthy standard 404 Not Found without advertising HushGate.
+// ServeHTTP handles incoming HTTP requests; non-WS, wrong-path, or wrong-subprotocol
+// traffic gets a stealthy standard 404 Not Found without leaking 426 or 101+Close.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != s.cfg.Path {
+	if s.cfg.NoiseKey == nil || s.cfg.NoiseKey.Curve() != ecdh.P384() || strings.TrimSpace(s.cfg.Token) == "" {
 		http.NotFound(w, r)
 		return
 	}
-	if !s.authorize(r) {
+	if r.Method != http.MethodGet || r.URL.Path != s.cfg.Path {
 		http.NotFound(w, r)
 		return
 	}
+	if !isValidWSUpgradeRequest(r) {
+		http.NotFound(w, r)
+		return
+	}
+
+	// Enforce bounded concurrency for pre-authentication handshakes.
+	select {
+	case s.handshakeSem <- struct{}{}:
+	default:
+		s.cfg.Logger.Printf("pre-auth handshake limit (%d) reached, rejecting %s", s.cfg.MaxConcurrentHandshakes, peerLogAddr(r))
+		http.NotFound(w, r)
+		return
+	}
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			<-s.handshakeSem
+		}
+	}
+	defer releaseSem()
 
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:       []string{protocol.Subprotocol},
 		InsecureSkipVerify: true, // non-browser native clients send no Origin
 	})
 	if err != nil {
-		s.cfg.Logger.Printf("ws accept failed from %s: %v", r.RemoteAddr, err)
+		s.cfg.Logger.Printf("ws accept failed from %s: %v", peerLogAddr(r), err)
 		return
 	}
 	if wsConn.Subprotocol() != protocol.Subprotocol {
-		_ = wsConn.Close(websocket.StatusProtocolError, "invalid subprotocol")
+		_ = wsConn.CloseNow()
 		return
 	}
 
-	sessID := s.sessSeq.Add(1)
-	s.cfg.Logger.Printf("session#%d connected from %s", sessID, r.RemoteAddr)
-
-	sessCtx, cancel := context.WithCancel(r.Context())
+	// Derive sessCtx from s.baseCtx (not r.Context(), per http.Hijacker best practice)
+	// so Server.Shutdown reliably cancels both active handshakes and Yamux sessions.
+	sessCtx, cancel := context.WithCancel(s.baseCtx)
 	defer cancel()
 
-	netConn := websocket.NetConn(sessCtx, wsConn, websocket.MessageBinary)
+	stopCloseOnShutdown := context.AfterFunc(sessCtx, func() {
+		_ = wsConn.CloseNow()
+	})
+	defer stopCloseOnShutdown()
+
+	rawNetConn := &wsCloseNowConn{
+		Conn: websocket.NetConn(sessCtx, wsConn, websocket.MessageBinary),
+		ws:   wsConn,
+	}
+	wsConn.SetReadLimit(preAuthWSReadLimit)
+	secureConn, err := noise.ServerHandshake(rawNetConn, s.cfg.NoiseKey, s.cfg.Token, noise.HandshakeOptions{
+		Timeout:      s.cfg.HandshakeTimeout,
+		MaxClockSkew: s.cfg.MaxClockSkew,
+		ReplayCache:  s.cfg.ReplayCache,
+		MaxFrames:    s.cfg.MaxNoiseFrames,
+	})
+	// Release pre-auth handshake concurrency slot immediately once Noise handshake finishes.
+	releaseSem()
+	if err != nil {
+		s.logHandshakeFailure(r, err)
+		_ = rawNetConn.Close()
+		return
+	}
+	wsConn.SetReadLimit(-1)
+
+	sessID := s.sessSeq.Add(1)
+	s.cfg.Logger.Printf("session#%d connected from %s", sessID, peerLogAddr(r))
+
 	ymCfg := yamux.DefaultConfig()
 	ymCfg.EnableKeepAlive = true
 	ymCfg.KeepAliveInterval = s.cfg.KeepAlive
 	ymCfg.ConnectionWriteTimeout = yamuxWriteTimeout(s.cfg.KeepAlive)
 	ymCfg.MaxStreamWindowSize = 2 * 1024 * 1024
+	// Disable Yamux's unconditional half-close timer so long-running TCP half-closed
+	// transfers (>5m in the remaining open direction) are never forcibly RST-killed.
+	ymCfg.StreamCloseTimeout = 0
 	ymCfg.LogOutput = io.Discard
 
-	session, err := yamux.Server(netConn, ymCfg)
+	session, err := yamux.Server(secureConn, ymCfg)
 	if err != nil {
-		_ = netConn.Close()
+		_ = secureConn.Close()
 		s.cfg.Logger.Printf("session#%d yamux init failed: %v", sessID, err)
 		return
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	for {
 		stream, err := session.AcceptStream()
@@ -156,21 +256,73 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) authorize(r *http.Request) bool {
-	if s.cfg.Token == "" {
-		return true
-	}
-	const prefix = "Bearer "
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, prefix) {
+func isValidWSUpgradeRequest(r *http.Request) bool {
+	if !r.ProtoAtLeast(1, 1) {
 		return false
 	}
-	provided := auth[len(prefix):]
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+	if !headerContainsToken(r.Header, "Upgrade", "websocket", true) {
+		return false
+	}
+	if !headerContainsToken(r.Header, "Connection", "upgrade", true) {
+		return false
+	}
+	if !headerContainsToken(r.Header, "Sec-WebSocket-Protocol", protocol.Subprotocol, false) {
+		return false
+	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return false
+	}
+	secKeys := r.Header.Values("Sec-WebSocket-Key")
+	if len(secKeys) != 1 {
+		return false
+	}
+	decodedKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(secKeys[0]))
+	if err != nil || len(decodedKey) != 16 {
+		return false
+	}
+	return true
+}
+
+func headerContainsToken(h http.Header, key, want string, foldCase bool) bool {
+	for _, line := range h.Values(key) {
+		for _, part := range strings.Split(line, ",") {
+			tok := strings.TrimSpace(part)
+			if foldCase {
+				if strings.EqualFold(tok, want) {
+					return true
+				}
+			} else if tok == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func peerLogAddr(r *http.Request) string {
+	// X-Forwarded-For is recorded solely for operator diagnostics behind reverse proxies,
+	// never for access control or security decisions.
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		return fmt.Sprintf("%s (X-Forwarded-For: %s)", r.RemoteAddr, xff)
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) logHandshakeFailure(r *http.Request, err error) {
+	reason := "handshake failed"
+	switch {
+	case errors.Is(err, noise.ErrClockSkew):
+		reason = "clock skew"
+	case errors.Is(err, noise.ErrReplay):
+		reason = "replay detected"
+	case errors.Is(err, noise.ErrHandshakeFailed):
+		reason = "auth/protocol failed"
+	}
+	s.cfg.Logger.Printf("noise handshake rejected from %s [%s]: %v", peerLogAddr(r), reason, err)
 }
 
 func (s *Server) handleStream(ctx context.Context, stream *yamux.Stream) {
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	cmd, targetAddr, err := protocol.ReadRequest(stream)
@@ -214,7 +366,7 @@ func (s *Server) handleTCPDial(ctx context.Context, stream *yamux.Stream, target
 		_ = protocol.WriteResponse(stream, protocol.StatusDialFailed, []byte(err.Error()))
 		return
 	}
-	defer dst.Close()
+	defer func() { _ = dst.Close() }()
 
 	if err := protocol.WriteResponse(stream, protocol.StatusOK, nil); err != nil {
 		return
@@ -245,7 +397,6 @@ func (s *Server) handleProbeTCP(ctx context.Context, stream *yamux.Stream, targe
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	start := time.Now()
 	addrs, port, denied, err := s.cfg.Allowlist.ResolveAllAndCheck(probeCtx, "tcp", target)
 	if err != nil {
 		status := protocol.StatusDialFailed
@@ -262,15 +413,13 @@ func (s *Server) handleProbeTCP(ctx context.Context, stream *yamux.Stream, targe
 	}
 	_ = c.Close()
 
-	rttMs := clampUint16(time.Since(start).Milliseconds())
-	_ = protocol.WriteResponse(stream, protocol.StatusOK, protocol.EncodeRTT(rttMs))
+	_ = protocol.WriteResponse(stream, protocol.StatusOK, nil)
 }
 
 func (s *Server) handleProbeUDP(ctx context.Context, stream *yamux.Stream, target string) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	start := time.Now()
 	_, _, denied, err := s.cfg.Allowlist.ResolveAndCheck(probeCtx, "udp", target)
 	if err != nil {
 		status := protocol.StatusDialFailed
@@ -280,18 +429,7 @@ func (s *Server) handleProbeUDP(ctx context.Context, stream *yamux.Stream, targe
 		_ = protocol.WriteResponse(stream, status, []byte(err.Error()))
 		return
 	}
-	rttMs := clampUint16(time.Since(start).Milliseconds())
-	_ = protocol.WriteResponse(stream, protocol.StatusOK, protocol.EncodeRTT(rttMs))
-}
-
-func clampUint16(v int64) uint16 {
-	if v < 1 {
-		return 1
-	}
-	if v > 65535 {
-		return 65535
-	}
-	return uint16(v)
+	_ = protocol.WriteResponse(stream, protocol.StatusOK, nil)
 }
 
 // dialTCPCandidates dials one or more ACL-permitted IPv4/IPv6 candidates with RFC 8305

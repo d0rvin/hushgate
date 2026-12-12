@@ -3,30 +3,38 @@ package tunnel
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/d0rvin/hushgate/internal/cert"
 	"github.com/d0rvin/hushgate/internal/model"
-	"github.com/hashicorp/yamux"
-
+	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
+	"github.com/hashicorp/yamux"
 )
 
-// SessionOptions controls GatewaySession keepalive, backoff, and grace timings.
+// ErrLegacyV1Gateway is returned when a stored gateway lacks a v2 Noise static public key
+// and must be re-paired against a v2 hushgate-server.
+var ErrLegacyV1Gateway = errors.New("legacy v1 gateway requires re-pairing")
+
+// SessionOptions controls GatewaySession keepalive, backoff, dial/handshake timeouts, TLS roots, and grace timings.
 type SessionOptions struct {
-	KeepAlive        time.Duration // defaults to 5s
-	HandshakeTimeout time.Duration // defaults to 8s
-	MinBackoff       time.Duration // defaults to 1s
-	MaxBackoff       time.Duration // defaults to 15s
-	ReconnectGrace   time.Duration // defaults to 4s
+	KeepAlive        time.Duration  // defaults to 5s
+	HandshakeTimeout time.Duration  // defaults to 8s
+	MinBackoff       time.Duration  // defaults to 1s
+	MaxBackoff       time.Duration  // defaults to 15s
+	ReconnectGrace   time.Duration  // defaults to 4s
+	DialTimeout      time.Duration  // defaults to 15s
+	TLSRootCAs       *x509.CertPool // nil = OS system CA roots; non-nil = custom roots (tests)
+	MaxNoiseFrames   uint64         // 0 = default (1<<32)
 	OnStateChange    func(model.GatewayStatus)
 	OnLog            func(level, msg string)
 }
@@ -47,14 +55,16 @@ func (o SessionOptions) withDefaults() SessionOptions {
 	if o.ReconnectGrace <= 0 {
 		o.ReconnectGrace = 4 * time.Second
 	}
+	if o.DialTimeout <= 0 {
+		o.DialTimeout = 15 * time.Second
+	}
 	return o
 }
 
-// GatewaySession maintains one resilient WSS + Yamux multiplexed session to a single gateway.
+// GatewaySession maintains one resilient WS/WSS + Noise + Yamux multiplexed session to a single gateway.
 type GatewaySession struct {
-	cfg       model.GatewayConfig
-	opts      SessionOptions
-	tlsConfig *tls.Config
+	cfg  model.GatewayConfig
+	opts SessionOptions
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -75,25 +85,28 @@ type GatewaySession struct {
 }
 
 func NewGatewaySession(cfg model.GatewayConfig, opts SessionOptions) (*GatewaySession, error) {
-	tlsCfg, err := cert.ClientTLSConfig(cfg.Fingerprint)
-	if err != nil {
-		return nil, fmt.Errorf("gateway %q tls config: %w", cfg.Name, err)
+	if cfg.IsLegacyV1() {
+		return nil, ErrLegacyV1Gateway
+	}
+	if _, _, err := noise.ParsePublicKey(cfg.PublicKey); err != nil {
+		return nil, fmt.Errorf("gateway %q public key: %w", cfg.Name, err)
+	}
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, fmt.Errorf("gateway %q: missing token", cfg.Name)
 	}
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &GatewaySession{
 		cfg:            cfg,
 		opts:           opts,
-		tlsConfig:      tlsCfg,
 		ctx:            ctx,
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		readyCh:        make(chan struct{}),
 		displayNameVal: cfg.Name,
 		status: model.GatewayStatus{
-			ID:        cfg.ID,
-			State:     model.GatewayStandby,
-			UpdatedAt: time.Now(),
+			ID:    cfg.ID,
+			State: model.GatewayStandby,
 		},
 		triggerCh: make(chan string, 4),
 	}, nil
@@ -104,6 +117,35 @@ func (g *GatewaySession) SetDisplayName(name string) {
 	g.mu.Lock()
 	g.displayNameVal = name
 	g.mu.Unlock()
+}
+
+// UpdateTimingOptions hot-updates mutable client-side timing parameters safely.
+// Callers should trigger reconnect separately when KeepAlive changes.
+func (g *GatewaySession) UpdateTimingOptions(opts SessionOptions) {
+	g.mu.Lock()
+	if opts.KeepAlive > 0 {
+		g.opts.KeepAlive = opts.KeepAlive
+	}
+	if opts.HandshakeTimeout > 0 {
+		g.opts.HandshakeTimeout = opts.HandshakeTimeout
+	}
+	if opts.MaxBackoff > 0 {
+		g.opts.MaxBackoff = opts.MaxBackoff
+	}
+	if opts.ReconnectGrace > 0 {
+		g.opts.ReconnectGrace = opts.ReconnectGrace
+	}
+	if opts.DialTimeout > 0 {
+		g.opts.DialTimeout = opts.DialTimeout
+	}
+	g.mu.Unlock()
+}
+
+func (g *GatewaySession) timingOpts() SessionOptions {
+	g.mu.RLock()
+	o := g.opts
+	g.mu.RUnlock()
+	return o
 }
 
 func (g *GatewaySession) displayName() string {
@@ -122,7 +164,6 @@ func (g *GatewaySession) Start() {
 	// avoiding any re-entrant lock cycle when callers hold their own mutex.
 	g.mu.Lock()
 	g.status.State = model.GatewayConnecting
-	g.status.UpdatedAt = time.Now()
 	g.mu.Unlock()
 	go g.runLoop()
 }
@@ -278,7 +319,8 @@ func (g *GatewaySession) OpenUDP(ctx context.Context, target string) (*yamux.Str
 }
 
 func (g *GatewaySession) openCommandStream(ctx context.Context, cmd byte, target string) (*yamux.Stream, error) {
-	sess, err := g.WaitSession(ctx, g.opts.ReconnectGrace)
+	opts := g.timingOpts()
+	sess, err := g.WaitSession(ctx, opts.ReconnectGrace)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +334,7 @@ func (g *GatewaySession) openCommandStream(ctx context.Context, cmd byte, target
 	})
 	defer stopCancel()
 
-	_ = stream.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = stream.SetDeadline(time.Now().Add(opts.DialTimeout))
 	if err := protocol.WriteRequest(stream, cmd, target); err != nil {
 		_ = stream.Close()
 		return nil, err
@@ -329,7 +371,7 @@ func (g *GatewaySession) ProbeTarget(ctx context.Context, proto model.Protocol, 
 	if err != nil {
 		return 0, err
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	cmd := protocol.CmdProbeTCP
 	if proto == model.ProtoUDP {
@@ -396,9 +438,10 @@ func (g *GatewaySession) runLoop() {
 			g.log("info", fmt.Sprintf("Gateway %q unreachable (%v), standby retry in %s", g.displayName(), err, backoff))
 
 			wait := jitterDuration(backoff)
+			maxBackoff := g.timingOpts().MaxBackoff
 			backoff *= 2
-			if backoff > g.opts.MaxBackoff {
-				backoff = g.opts.MaxBackoff
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 
 			timer := time.NewTimer(wait)
@@ -437,57 +480,125 @@ func (g *GatewaySession) runLoop() {
 }
 
 func (g *GatewaySession) dialOnce() (*yamux.Session, context.CancelFunc, int, error) {
-	dialCtx, cancelDial := context.WithTimeout(g.ctx, g.opts.HandshakeTimeout)
+	opts := g.timingOpts()
+	handshakeDeadline := time.Now().Add(opts.HandshakeTimeout)
+	dialCtx, cancelDial := context.WithDeadline(g.ctx, handshakeDeadline)
 	defer cancelDial()
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:     g.tlsConfig.Clone(),
-			ForceAttemptHTTP2:   false, // WebSocket Upgrade requires HTTP/1.1
-			DisableCompression:  true,
-			ReadBufferSize:      64 * 1024,
-			WriteBufferSize:     64 * 1024,
-			TLSHandshakeTimeout: g.opts.HandshakeTimeout,
-		},
+	tr := &http.Transport{
+		ForceAttemptHTTP2:  false, // WebSocket Upgrade requires HTTP/1.1
+		DisableCompression: true,
+		ReadBufferSize:     64 * 1024,
+		WriteBufferSize:    64 * 1024,
 	}
+	if g.cfg.TLS {
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			RootCAs:            opts.TLSRootCAs,
+			InsecureSkipVerify: g.cfg.TLSInsecure,
+		}
+		tr.TLSHandshakeTimeout = opts.HandshakeTimeout
+		tr.Proxy = http.ProxyFromEnvironment
+	} else {
+		tr.TLSClientConfig = nil
+		tr.Proxy = nil // Never route direct LAN ws:// through HTTP_PROXY
+	}
+	defer tr.CloseIdleConnections()
 
-	headers := http.Header{}
-	if g.cfg.Token != "" {
-		headers.Set("Authorization", "Bearer "+g.cfg.Token)
-	}
+	httpClient := &http.Client{Transport: tr}
 
 	start := time.Now()
-	wsConn, _, err := websocket.Dial(dialCtx, g.cfg.WSSURL(), &websocket.DialOptions{
+	wsConn, resp, err := websocket.Dial(dialCtx, g.cfg.WSURL(), &websocket.DialOptions{
 		HTTPClient:   httpClient,
-		HTTPHeader:   headers,
 		Subprotocols: []string{protocol.Subprotocol},
 	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	if wsConn.Subprotocol() != protocol.Subprotocol {
+		_ = wsConn.CloseNow()
+		return nil, nil, 0, fmt.Errorf("noise handshake: server did not negotiate subprotocol %s", protocol.Subprotocol)
 	}
 
 	connCtx, cancelConn := context.WithCancel(g.ctx)
-	netConn := websocket.NetConn(connCtx, wsConn, websocket.MessageBinary)
+	rawNetConn := &wsCloseNowConn{
+		Conn: websocket.NetConn(connCtx, wsConn, websocket.MessageBinary),
+		ws:   wsConn,
+	}
+	wsConn.SetReadLimit(preAuthWSReadLimit)
+
+	remaining := time.Until(handshakeDeadline)
+	if remaining <= 0 {
+		cancelConn()
+		_ = rawNetConn.Close()
+		return nil, nil, 0, fmt.Errorf("noise handshake: %w", context.DeadlineExceeded)
+	}
+
+	stopHandshakeCancel := context.AfterFunc(dialCtx, func() {
+		_ = wsConn.CloseNow()
+	})
+	secureConn, err := noise.ClientHandshake(rawNetConn, g.cfg.PublicKey, g.cfg.Token, noise.HandshakeOptions{
+		Timeout:   remaining,
+		MaxFrames: g.opts.MaxNoiseFrames,
+	})
+	if !stopHandshakeCancel() || err != nil {
+		if err == nil {
+			err = dialCtx.Err()
+		}
+		cancelConn()
+		if secureConn != nil {
+			_ = secureConn.Close()
+		} else {
+			_ = rawNetConn.Close()
+		}
+		return nil, nil, 0, fmt.Errorf("noise handshake: %w", err)
+	}
+	wsConn.SetReadLimit(-1)
+
+	// Ensure fast teardown on connCtx cancellation (Close or blackhole recovery)
+	// without blocking on a 5-second WebSocket close handshake.
+	stopSessionClose := context.AfterFunc(connCtx, func() {
+		_ = wsConn.CloseNow()
+	})
+	cleanupConn := func() {
+		stopSessionClose()
+		cancelConn()
+		_ = wsConn.CloseNow()
+	}
 
 	ymCfg := yamux.DefaultConfig()
 	ymCfg.EnableKeepAlive = true
-	ymCfg.KeepAliveInterval = g.opts.KeepAlive
-	ymCfg.ConnectionWriteTimeout = yamuxWriteTimeout(g.opts.KeepAlive)
+	ymCfg.KeepAliveInterval = opts.KeepAlive
+	ymCfg.ConnectionWriteTimeout = yamuxWriteTimeout(opts.KeepAlive)
 	ymCfg.MaxStreamWindowSize = 2 * 1024 * 1024
+	// Disable Yamux's unconditional half-close timer so long-running TCP half-closed
+	// transfers (>5m in the remaining open direction) are never forcibly RST-killed.
+	ymCfg.StreamCloseTimeout = 0
 	ymCfg.LogOutput = io.Discard
 
-	sess, err := yamux.Client(netConn, ymCfg)
+	sess, err := yamux.Client(secureConn, ymCfg)
 	if err != nil {
-		cancelConn()
-		_ = netConn.Close()
+		cleanupConn()
+		_ = secureConn.Close()
 		return nil, nil, 0, err
 	}
 
-	// Verify yamux ping round-trip right away to measure accurate RTT.
-	rtt, err := sess.Ping()
-	if err != nil {
+	// Verify yamux ping round-trip right away to measure accurate RTT,
+	// bounded by dialCtx so a half-open peer cannot hang dialOnce.
+	stopPingCancel := context.AfterFunc(dialCtx, func() {
 		_ = sess.Close()
-		cancelConn()
+		_ = wsConn.CloseNow()
+	})
+	rtt, err := sess.Ping()
+	if !stopPingCancel() || err != nil {
+		if err == nil {
+			err = dialCtx.Err()
+		}
+		_ = sess.Close()
+		cleanupConn()
 		return nil, nil, 0, fmt.Errorf("initial yamux ping: %w", err)
 	}
 	rttMs := int(rtt.Milliseconds())
@@ -497,7 +608,7 @@ func (g *GatewaySession) dialOnce() (*yamux.Session, context.CancelFunc, int, er
 			rttMs = 1
 		}
 	}
-	return sess, cancelConn, rttMs, nil
+	return sess, cleanupConn, rttMs, nil
 }
 
 func (g *GatewaySession) attachSession(sess *yamux.Session, cancelConn context.CancelFunc) {
@@ -554,7 +665,6 @@ func (g *GatewaySession) setState(state model.GatewayState, rttMs int, lastErr s
 		State:     state,
 		RTTMs:     rttMs,
 		LastError: lastErr,
-		UpdatedAt: time.Now(),
 	}
 	if g.session != nil {
 		st.ActiveStreams = g.session.NumStreams()

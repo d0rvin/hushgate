@@ -18,14 +18,14 @@ import (
 func TestSetGroupEnabledWhilePausedAll(t *testing.T) {
 	_, id, srvAddr := startTestServer(t, "")
 	targetLn, _ := net.Listen("tcp4", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go echoTCPAcceptLoop(targetLn)
 
 	localPort := reserveFreeDualStackPort(t)
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID: "gw-p", Name: "Pause GW", Endpoint: srvAddr, Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-p", Name: "Pause GW", TLS: false, Endpoint: srvAddr, Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID: "grp-p", Name: "Group P", GatewayID: "gw-p", Enabled: true,
@@ -62,14 +62,14 @@ func TestSetGroupEnabledWhilePausedAll(t *testing.T) {
 func TestGatewayRenameKeepsLiveConnectionsAlive(t *testing.T) {
 	_, id, srvAddr := startTestServer(t, "")
 	targetLn, _ := net.Listen("tcp4", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go echoTCPAcceptLoop(targetLn)
 
 	localPort := reserveFreeDualStackPort(t)
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID: "gw-rn", Name: "Old GW", Endpoint: srvAddr, Path: "/ws",
-		Fingerprint: id.Fingerprint, Token: id.Token,
+		ID: "gw-rn", Name: "Old GW", TLS: false, Endpoint: srvAddr, Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID: "grp-rn", Name: "Old Grp", GatewayID: "gw-rn", Enabled: true,
@@ -89,7 +89,7 @@ func TestGatewayRenameKeepsLiveConnectionsAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	writeRead := func(msg string) {
 		t.Helper()
@@ -105,10 +105,10 @@ func TestGatewayRenameKeepsLiveConnectionsAlive(t *testing.T) {
 	writeRead("before-rename")
 
 	// Rename BOTH gateway and group (same transport credentials).
-	uri := protocol.FormatPairingURI(protocol.PairingInfo{
-		Endpoint: srvAddr, Path: "/ws", Fingerprint: id.Fingerprint, Token: id.Token,
+	code := protocol.FormatPairingCode(protocol.PairingInfo{
+		Path: "/ws", PublicKey: id.PublicKey, Token: id.Token,
 	})
-	if _, err := eng.UpdateGatewayFromPairing("gw-rn", "New GW", uri); err != nil {
+	if _, err := eng.UpdateGatewayFromPairing("gw-rn", "New GW", srvAddr, code, false, false); err != nil {
 		t.Fatalf("UpdateGatewayFromPairing: %v", err)
 	}
 	if _, err := eng.UpsertGroup("grp-rn", "New Grp", "gw-rn"); err != nil {
@@ -123,7 +123,7 @@ func TestGatewayRenameKeepsLiveConnectionsAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial c2: %v", err)
 	}
-	defer c2.Close()
+	defer func() { _ = c2.Close() }()
 	_, _ = c2.Write([]byte("hi"))
 	rx := make([]byte, 2)
 	_, _ = io.ReadFull(c2, rx)
@@ -158,20 +158,20 @@ func TestServerShutdownClosesActiveHijackedSession(t *testing.T) {
 	sess := startConnectedGateway(t, srvAddr, id)
 
 	targetLn, _ := net.Listen("tcp4", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go echoTCPAcceptLoop(targetLn)
 
 	tcpLn, err := tunnel.StartTCPListener("127.0.0.1:0", targetLn.Addr().String(), sess)
 	if err != nil {
 		t.Fatalf("StartTCPListener: %v", err)
 	}
-	defer tcpLn.Close()
+	defer func() { _ = tcpLn.Close() }()
 
 	c, err := net.DialTimeout("tcp4", tcpLn.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	_, _ = c.Write([]byte("ok"))
 	rx := make([]byte, 2)
 	_, _ = io.ReadFull(c, rx)
@@ -196,14 +196,14 @@ func TestStaleSessionCallbackDoesNotKillNewSession(t *testing.T) {
 	_, id1, srvAddr1 := startTestServer(t, "")
 	_, id2, srvAddr2 := startTestServer(t, "")
 	targetLn, _ := net.Listen("tcp4", "127.0.0.1:0")
-	defer targetLn.Close()
+	defer func() { _ = targetLn.Close() }()
 	go echoTCPAcceptLoop(targetLn)
 
 	localPort := reserveFreeDualStackPort(t)
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID: "gw-swap", Name: "Swap GW", Endpoint: srvAddr1, Path: "/ws",
-		Fingerprint: id1.Fingerprint, Token: id1.Token,
+		ID: "gw-swap", Name: "Swap GW", TLS: false, Endpoint: srvAddr1, Path: "/ws",
+		PublicKey: id1.PublicKey, Token: id1.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID: "grp-swap", Name: "Swap Grp", GatewayID: "gw-swap", Enabled: true,
@@ -219,17 +219,17 @@ func TestStaleSessionCallbackDoesNotKillNewSession(t *testing.T) {
 	waitEngineRulesListening(t, eng, "r-swap")
 
 	// Rapidly swap gateway to srv2 multiple times to stress stale session callbacks.
-	uri1 := protocol.FormatPairingURI(protocol.PairingInfo{Endpoint: srvAddr1, Path: "/ws", Fingerprint: id1.Fingerprint, Token: id1.Token})
-	uri2 := protocol.FormatPairingURI(protocol.PairingInfo{Endpoint: srvAddr2, Path: "/ws", Fingerprint: id2.Fingerprint, Token: id2.Token})
+	code1 := protocol.FormatPairingCode(protocol.PairingInfo{Path: "/ws", PublicKey: id1.PublicKey, Token: id1.Token})
+	code2 := protocol.FormatPairingCode(protocol.PairingInfo{Path: "/ws", PublicKey: id2.PublicKey, Token: id2.Token})
 	for i := 0; i < 4; i++ {
-		if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", uri2); err != nil {
+		if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", srvAddr2, code2, false, false); err != nil {
 			t.Fatalf("swap to 2: %v", err)
 		}
-		if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", uri1); err != nil {
+		if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", srvAddr1, code1, false, false); err != nil {
 			t.Fatalf("swap to 1: %v", err)
 		}
 	}
-	if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", uri2); err != nil {
+	if _, err := eng.UpdateGatewayFromPairing("gw-swap", "Swap GW", srvAddr2, code2, false, false); err != nil {
 		t.Fatalf("final swap to 2: %v", err)
 	}
 

@@ -4,18 +4,33 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/d0rvin/hushgate/internal/i18n"
 	"github.com/d0rvin/hushgate/internal/model"
+	"github.com/d0rvin/hushgate/internal/noise"
+	"github.com/d0rvin/hushgate/internal/protocol"
 	"github.com/d0rvin/hushgate/internal/tunnel"
 	mdui "github.com/egoist/mygo/ui"
 )
 
-func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
+func TestMainWindowRenderCleanly(t *testing.T) {
+	id1, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+	id2, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{
-		{ID: "gw-1", Name: "办公跳板机", Endpoint: "jump.corp.internal:8443", Path: "/ws", Fingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000000", Token: "tok"},
+		{ID: "gw-1", Name: "办公跳板机", Endpoint: "jump.corp.internal:8443", Path: "/ws", TLS: false, PublicKey: id1.PublicKey, Token: id1.Token},
+		{ID: "gw-2", Name: "反代入口", Endpoint: "tunnel.example.com", Path: "/ws-9f3a", TLS: true, TLSInsecure: true, PublicKey: id2.PublicKey, Token: id2.Token},
+		{ID: "gw-legacy", Name: "旧版网关", Endpoint: "old.corp.internal:8443", Path: "/ws", TLS: false, PublicKey: "", Token: "legacy-tok"},
 	}
 	cfg.Groups = []model.GroupConfig{
 		{
@@ -78,13 +93,12 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 				ID: 99, Proto: model.ProtoTCP, GroupName: "数仓开发", RuleName: "测试端口", GatewayName: "办公跳板机",
 				LocalPort: 12, SourceAddr: "127.0.0.1:9510", Process: "curl.exe", RemoteAddr: "1.1.1.1:111",
 				DownloadBytes: 0, UploadBytes: 0, StartedAt: now.Add(-15 * time.Second), ClosedAt: now.Add(-13 * time.Second),
-				Closed: true, Error: "dial tcp 1.1.1.1:111: connectex: connection refused",
+				Error: "dial tcp 1.1.1.1:111: connectex: connection refused",
 			},
 			{
 				ID: 98, Proto: model.ProtoTCP, GroupName: "数仓开发", RuleName: "Doris FE", GatewayName: "办公跳板机",
 				LocalPort: 19030, SourceAddr: "127.0.0.1:51002", Process: "datagrip64.exe", RemoteAddr: "doris-fe-prod.corp.internal:9030",
 				DownloadBytes: 22400, UploadBytes: 22500, StartedAt: now.Add(-2 * time.Minute), ClosedAt: now.Add(-90 * time.Second),
-				Closed: true,
 			},
 		},
 	}
@@ -132,19 +146,6 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 			_ = f.Close()
 		}
 		app.connTabIdx = 0
-		app.popoverExpandedGroup = ""
-		popCollapsedImg := mdui.Render(app.viewTrayPopover, popoverWidth, popoverHeight, 1.5)
-		if f, err := os.Create(filepath.Join(outDir, "popover_collapsed.png")); err == nil {
-			_ = png.Encode(f, popCollapsedImg)
-			_ = f.Close()
-		}
-		app.popoverExpandedGroup = "grp-1"
-		popExpandedImg := mdui.Render(app.viewTrayPopover, popoverWidth, popoverHeight, 1.5)
-		if f, err := os.Create(filepath.Join(outDir, "popover_expanded.png")); err == nil {
-			_ = png.Encode(f, popExpandedImg)
-			_ = f.Close()
-		}
-		app.popoverExpandedGroup = ""
 
 		// Also render Rule Modal with live inline field validation errors!
 		app.activeTab = "groups"
@@ -160,6 +161,17 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 			_ = f.Close()
 		}
 		app.ruleModalOpen = false
+
+		// Also render Settings with Advanced Settings expanded.
+		app.activeTab = "settings"
+		app.advSettingsOpen = true
+		app.syncAdvancedSettingsForm(app.snap.Config.Settings)
+		advImg := mdui.Render(app.viewMainWindow, mainWindowWidth, mainWindowHeight+240, 1.5)
+		if f, err := os.Create(filepath.Join(outDir, "settings_advanced_open.png")); err == nil {
+			_ = png.Encode(f, advImg)
+			_ = f.Close()
+		}
+		app.advSettingsOpen = false
 	}
 
 	// Unit-test frontend validators directly.
@@ -195,31 +207,9 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 		t.Fatalf("expected port_bind_busy for unixBusy, got %q", got)
 	}
 
-	// Test Tray Popover view (default collapsed, expanded, and empty onboarding).
-	if app.popoverExpandedGroup != "" {
-		t.Fatalf("expected tray popover groups collapsed by default, got %q", app.popoverExpandedGroup)
-	}
-	popTester := mdui.NewTester(app.viewTrayPopover, popoverWidth, popoverHeight)
-	popTester.Frame()
-	app.togglePopoverGroupExpanded("grp-1")
-	if app.popoverExpandedGroup != "grp-1" {
-		t.Fatalf("expected tray popover grp-1 expanded, got %q", app.popoverExpandedGroup)
-	}
-	popTester.Frame()
-	app.togglePopoverGroupExpanded("grp-2")
-	if app.popoverExpandedGroup != "grp-2" {
-		t.Fatalf("expected tray popover expanding grp-2 to collapse grp-1, got %q", app.popoverExpandedGroup)
-	}
-	popTester.Frame()
-	app.togglePopoverGroupExpanded("grp-2")
-	if app.popoverExpandedGroup != "" {
-		t.Fatalf("expected toggling tray popover grp-2 again to collapse all, got %q", app.popoverExpandedGroup)
-	}
-
 	emptyEng := tunnel.NewEngine(model.DefaultConfig(), nil)
 	emptyApp := NewApp(emptyEng)
 	mdui.NewTester(emptyApp.viewMainWindow, mainWindowWidth, mainWindowHeight).Frame()
-	mdui.NewTester(emptyApp.viewTrayPopover, popoverWidth, popoverHeight).Frame()
 
 	if outDir := os.Getenv("HUSHGATE_SNAPSHOT_DIR"); outDir != "" {
 		onbImg := mdui.Render(emptyApp.viewMainWindow, mainWindowWidth, mainWindowHeight, 1.5)
@@ -233,7 +223,22 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 			_ = png.Encode(f, gwModalImg)
 			_ = f.Close()
 		}
+		// Render fullest possible Add Gateway state: Server Command + Copied state + Name + Addr + Code + TLS ON + Skip Verify ON + Dial Preview + Visible Toast!
+		emptyApp.gwFormName = "内网反代"
+		emptyApp.gwFormAddr = "tunnel.example.com:8443"
+		emptyApp.gwFormCode = protocol.FormatPairingCode(protocol.PairingInfo{Path: "/ws", PublicKey: id1.PublicKey, Token: id1.Token})
+		emptyApp.gwFormTLS = true
+		emptyApp.gwFormTLSInsecure = true
+		emptyApp.gwCmdCopiedUntil = time.Now().Add(2 * time.Second)
+		emptyApp.toastMsg = emptyApp.tr("groups.copied") + " " + emptyApp.tr("modal.server_cmd")
+		emptyApp.toastUntil = time.Now().Add(2 * time.Second)
+		gwFullImg := mdui.Render(emptyApp.viewMainWindow, mainWindowWidth, mainWindowHeight, 1.5)
+		if f, err := os.Create(filepath.Join(outDir, "add_gateway_modal_full.png")); err == nil {
+			_ = png.Encode(f, gwFullImg)
+			_ = f.Close()
+		}
 		emptyApp.gwModalOpen = false
+		emptyApp.toastMsg = ""
 	}
 
 	// Verify status & macOS template PNG icons render non-empty.
@@ -282,4 +287,259 @@ func TestMainWindowAndPopoverRenderCleanly(t *testing.T) {
 	animTester.Frame()
 	app.toggleGroupExpanded("grp-2")
 	animTester.Frame()
+
+	// Render Gateway modal with valid v2 pairing code (both direct and TLS modes) and legacy v1 edit mode.
+	app.activeTab = "gateways"
+	gw2 := cfg.Gateways[1]
+	app.openGatewayModal(&gw2)
+	if !app.gwFormTLS || app.gwFormTLSDirty || app.gwFormAddr != "tunnel.example.com" || !strings.HasPrefix(app.gwFormCode, protocol.PairingCodePrefix) {
+		t.Fatalf("unexpected edit v2 gateway modal state: tls=%v dirty=%v addr=%q code=%q", app.gwFormTLS, app.gwFormTLSDirty, app.gwFormAddr, app.gwFormCode)
+	}
+	if outDir := os.Getenv("HUSHGATE_SNAPSHOT_DIR"); outDir != "" {
+		editGWImg := mdui.Render(app.viewMainWindow, mainWindowWidth, mainWindowHeight, 1.5)
+		if f, err := os.Create(filepath.Join(outDir, "edit_gateway_modal.png")); err == nil {
+			_ = png.Encode(f, editGWImg)
+			_ = f.Close()
+		}
+	}
+	animTester.Frame()
+
+	gwLegacy := cfg.Gateways[2]
+	app.openGatewayModal(&gwLegacy)
+	if app.gwFormAddr != gwLegacy.Endpoint || app.gwFormCode != "" || app.gwFormTLS || app.gwFormTLSDirty {
+		t.Fatalf("expected legacy v1 gateway edit modal to keep endpoint, clear code, and reset TLS dirty, got tls=%v dirty=%v addr=%q code=%q", app.gwFormTLS, app.gwFormTLSDirty, app.gwFormAddr, app.gwFormCode)
+	}
+	animTester.Frame()
+	app.gwModalOpen = false
+}
+
+func TestValidateGatewayInputV2(t *testing.T) {
+	id1, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+	id2, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Gateways = []model.GatewayConfig{
+		{ID: "gw-tls", Name: "Proxy GW", Endpoint: "tunnel.example.com", Path: "/ws", TLS: true, PublicKey: id1.PublicKey, Token: id1.Token},
+		{ID: "gw-direct", Name: "Direct GW", Endpoint: "10.0.0.10:80", Path: "/ws", TLS: false, PublicKey: id1.PublicKey, Token: id1.Token},
+		{ID: "gw-legacy", Name: "Legacy GW", Endpoint: "legacy.example.com:8443", Path: "/ws", TLS: false, PublicKey: "", Token: "old"},
+	}
+	eng := tunnel.NewEngine(cfg, nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.snap.Config.Settings.Language = "en"
+
+	validCode := protocol.FormatPairingCode(protocol.PairingInfo{
+		Path:      "/ws",
+		PublicKey: id2.PublicKey,
+		Token:     id2.Token,
+	})
+
+	// Empty address & empty pairing code
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "   ", "   ", false, ""); aErr != app.tr("val.addr_req") || cErr != app.tr("val.uri_req") {
+		t.Fatalf("expected val.addr_req + val.uri_req, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Invalid server address (scheme included)
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "https://tunnel.example.com", validCode, true, ""); aErr != app.tr("val.addr_invalid") || cErr != "" {
+		t.Fatalf("expected val.addr_invalid, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Wrong pairing code prefix
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "jump.corp.internal:8443", "https://tunnel.example.com/ws", true, ""); aErr != "" || cErr != app.tr("val.uri_prefix") {
+		t.Fatalf("expected val.uri_prefix, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Legacy v1 pairing URI
+	legacyURI := "hg://wss/jump.corp.internal:8443/ws?fp=sha256:0000000000000000000000000000000000000000000000000000000000000000&tk=tok"
+	if _, _, _, _, cErr := app.validateGatewayInput(app.snap, "jump.corp.internal:8443", legacyURI, false, ""); cErr != app.tr("val.uri_legacy_v1") {
+		t.Fatalf("expected val.uri_legacy_v1, got %q", cErr)
+	}
+
+	// Valid new v2 address + pairing code
+	ep, wsPath, info, aErr, cErr := app.validateGatewayInput(app.snap, "jump.corp.internal:8443", validCode, false, "")
+	if aErr != "" || cErr != "" || ep != "jump.corp.internal:8443" || wsPath != "/ws" || info.PublicKey != id2.PublicKey {
+		t.Fatalf("expected valid v2 input to succeed, got ep=%q path=%q info=%+v aErr=%q cErr=%q", ep, wsPath, info, aErr, cErr)
+	}
+
+	// Reverse-proxy path override in Server Address takes precedence over pairing code path
+	ep, wsPath, _, aErr, cErr = app.validateGatewayInput(app.snap, "edge.example.com/proxy-ws", validCode, true, "")
+	if aErr != "" || cErr != "" || ep != "edge.example.com" || wsPath != "/proxy-ws" {
+		t.Fatalf("expected path override /proxy-ws, got ep=%q path=%q aErr=%q cErr=%q", ep, wsPath, aErr, cErr)
+	}
+
+	// TLS canonical duplicate: TUNNEL.EXAMPLE.COM:443 with TLS=true collides with tunnel.example.com (TLS=true)
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "TUNNEL.EXAMPLE.COM:443", validCode, true, ""); aErr != app.tr("val.gw_dup") || cErr != "" {
+		t.Fatalf("expected val.gw_dup for equivalent TLS gateway, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+	// Same endpoint+port with TLS=false is distinct and allowed
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "TUNNEL.EXAMPLE.COM:443", validCode, false, ""); aErr != "" || cErr != "" {
+		t.Fatalf("expected distinct TLS=false gateway to be allowed, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+	// Editing the same gateway ID is allowed
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "TUNNEL.EXAMPLE.COM:443", validCode, true, "gw-tls"); aErr != "" || cErr != "" {
+		t.Fatalf("expected editing same gateway to be allowed, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Direct canonical duplicate: 10.0.0.10 (default port 80) with TLS=false collides with 10.0.0.10:80 (TLS=false)
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "10.0.0.10", validCode, false, ""); aErr != app.tr("val.gw_dup") || cErr != "" {
+		t.Fatalf("expected val.gw_dup for equivalent direct gateway, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "10.0.0.10", validCode, true, ""); aErr != "" || cErr != "" {
+		t.Fatalf("expected distinct TLS=true gateway on 10.0.0.10 to be allowed, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Legacy v1 gateway entry should not block adding a fresh v2 gateway at the same endpoint
+	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "legacy.example.com:8443", validCode, false, ""); aErr != "" || cErr != "" {
+		t.Fatalf("expected legacy v1 entry not to block fresh v2 gateway, got addrErr=%q codeErr=%q", aErr, cErr)
+	}
+
+	// Auto-TLS on explicit :443 when user hasn't manually toggled TLS
+	app.openGatewayModal(nil)
+	app.gwFormAddr = "TUNNEL.EXAMPLE.COM:443"
+	app.onGatewayAddrChanged()
+	if !app.gwFormTLS {
+		t.Fatalf("expected explicit :443 address to auto-enable gwFormTLS when not dirty")
+	}
+	// Respect manual toggle off
+	app.gwFormTLS = false
+	app.gwFormTLSDirty = true
+	app.onGatewayAddrChanged()
+	if app.gwFormTLS {
+		t.Fatalf("expected manual TLS override (gwFormTLSDirty) not to be overwritten by :443 address")
+	}
+}
+
+func TestFriendlyNetErrorV2AndI18nParity(t *testing.T) {
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+
+	for _, lang := range []string{"zh", "en"} {
+		app.snap.Config.Settings.Language = lang
+
+		cases := []struct {
+			raw     string
+			wantKey string
+		}{
+			{"legacy v1 gateway requires re-pairing", "err.legacy_v1"},
+			{"tls: failed to verify certificate: x509: certificate signed by unknown authority", "err.tls_verify"},
+			{"tls: first record does not look like a TLS handshake", "err.tls_verify"},
+			{"x509: certificate is valid for a.example.com, not b.example.com", "err.tls_verify"},
+			{"noise handshake failed: unexpected EOF", "err.handshake_failed"},
+			{"noise: clock skew exceeded", "err.handshake_failed"},
+			{"failed to WebSocket dial: expected handshake response status code 101 but got 404", "err.handshake_failed"},
+			{"unexpected status 401", "err.handshake_failed"},
+			{"unexpected status 403", "err.handshake_failed"},
+			{"target denied by allow-cidr", "err.acl_denied"},
+			{"dial tcp 127.0.0.1:8443: connect: connection refused", "err.conn_refused"},
+			{"noise handshake: i/o timeout", "err.conn_timeout"},
+			{"dial tcp: lookup nope.invalid: no such host", "err.host_not_found"},
+			{"some other network drop", "err.net_unreachable"},
+		}
+		for _, tc := range cases {
+			got := app.friendlyNetError(tc.raw)
+			want := app.tr(tc.wantKey)
+			if got != want {
+				t.Fatalf("[%s] friendlyNetError(%q) = %q, want %q (%s)", lang, tc.raw, got, want, tc.wantKey)
+			}
+		}
+	}
+
+	// Verify zh/en i18n parity for all new & updated v2 keys.
+	v2Keys := []string{
+		"modal.gw_addr",
+		"val.addr_req",
+		"val.addr_invalid",
+		"val.uri_prefix",
+		"val.uri_legacy_v1",
+		"val.uri_incomplete",
+		"modal.gw_tls",
+		"modal.gw_tls_hint",
+		"modal.gw_tls_insecure",
+		"modal.gw_tls_insecure_hint",
+		"modal.gw_parsed_ok",
+		"err.legacy_v1",
+		"err.tls_verify",
+		"err.handshake_failed",
+		"gateways.tag_tls",
+		"gateways.tag_insecure",
+		"gateways.tag_direct",
+		"gateways.legacy_v1",
+		"settings.version",
+		"settings.version_desc",
+		"settings.commit",
+		"settings.commit_desc",
+		"settings.adv_title",
+		"settings.adv_desc",
+		"settings.adv_handshake",
+		"settings.adv_handshake_desc",
+		"settings.adv_keepalive",
+		"settings.adv_keepalive_desc",
+		"settings.adv_max_backoff",
+		"settings.adv_max_backoff_desc",
+		"settings.adv_grace",
+		"settings.adv_grace_desc",
+		"settings.adv_dial",
+		"settings.adv_dial_desc",
+		"settings.adv_probe",
+		"settings.adv_probe_desc",
+		"settings.adv_udp_idle",
+		"settings.adv_udp_idle_desc",
+		"settings.adv_reset",
+		"settings.adv_saved",
+		"settings.adv_reset_ok",
+		"val.sec_range",
+		"val.sec_range_zero",
+	}
+	for _, k := range v2Keys {
+		zh := i18n.T("zh", k)
+		en := i18n.T("en", k)
+		if zh == "" || zh == k {
+			t.Fatalf("missing zh i18n entry for key %q", k)
+		}
+		if en == "" || en == k {
+			t.Fatalf("missing en i18n entry for key %q", k)
+		}
+		if k != "gateways.tag_tls" && k != "settings.commit" && zh == en {
+			t.Fatalf("expected localized en translation distinct from zh for key %q (both %q)", k, en)
+		}
+	}
+	for _, lang := range []string{"zh", "en"} {
+		for _, k := range []string{
+			"settings.version_desc",
+			"settings.commit_desc",
+			"settings.adv_handshake_desc",
+			"settings.adv_keepalive_desc",
+			"settings.adv_max_backoff_desc",
+			"settings.adv_grace_desc",
+			"settings.adv_dial_desc",
+			"settings.adv_probe_desc",
+			"settings.adv_udp_idle_desc",
+		} {
+			v := i18n.T(lang, k)
+			if strings.ContainsAny(v, "()（）") {
+				t.Fatalf("[%s] %s should not contain parenthetical text: %q", lang, k, v)
+			}
+		}
+	}
+
+	// Verify Advanced Settings form validation bounds (including ProbeIntervalSec=0).
+	app.snap.Config.Settings.Language = "en"
+	app.syncAdvancedSettingsForm(model.DefaultSettings())
+	app.advProbeIntervalSec = "0"
+	if s, errs, ok := app.validateAdvancedSettingsForm(app.snap.Config.Settings); !ok || s.ProbeIntervalSec != 0 {
+		t.Fatalf("expected ProbeIntervalSec=0 to pass, got ok=%v s=%+v errs=%v", ok, s, errs)
+	}
+	app.advHandshakeSec = "1"
+	app.advProbeIntervalSec = "5"
+	app.advUDPIdleSec = "abc"
+	if _, errs, ok := app.validateAdvancedSettingsForm(app.snap.Config.Settings); ok || errs[0] == "" || errs[5] == "" || errs[6] == "" {
+		t.Fatalf("expected invalid advanced settings fields to report errors, got ok=%v errs=%v", ok, errs)
+	}
 }

@@ -19,18 +19,11 @@ import (
 
 const (
 	magicHeader   = "HGV1"
-	secretName    = "hushgate-config-master-key"
 	configFile    = "config.hg"
 	masterKeyFile = ".master.key"
 )
 
 var errMasterKeyMissing = errors.New("master key not found")
-
-// KeyStore optionally abstracts OS credential storage (e.g. legacy keyring migration or tests).
-type KeyStore interface {
-	Get(key string) (string, error)
-	Set(key, value string) error
-}
 
 // Store persists AppConfig locally using AES-256-GCM encryption.
 // The 256-bit master key is stored in a user-private file (.master.key, 0600) inside
@@ -38,7 +31,6 @@ type KeyStore interface {
 // access to saved configuration or trigger OS keychain password prompts.
 type Store struct {
 	dir       string
-	keyStore  KeyStore
 	mu        sync.Mutex
 	cachedKey []byte
 }
@@ -59,15 +51,11 @@ func DefaultDir() string {
 	return filepath.Clean(filepath.Join(base, "HushGate"))
 }
 
-func New(dir string, ks KeyStore) *Store {
+func New(dir string) *Store {
 	if strings.TrimSpace(dir) == "" {
 		dir = DefaultDir()
 	}
-	return &Store{dir: filepath.Clean(dir), keyStore: ks}
-}
-
-func (s *Store) Dir() string {
-	return s.dir
+	return &Store{dir: filepath.Clean(dir)}
 }
 
 func (s *Store) Path() string {
@@ -78,6 +66,10 @@ func (s *Store) KeyPath() string {
 	return filepath.Join(s.dir, masterKeyFile)
 }
 
+// Load reads and decrypts AppConfig from config.hg.
+// Legacy v1 configs (whose gateways carry a "fingerprint" field and lack "public_key"/"tls")
+// are unmarshaled non-destructively so groups and rules stay intact; those gateways remain
+// identifiable via GatewayConfig.IsLegacyV1() for UI re-pairing guidance.
 func (s *Store) Load() (model.AppConfig, error) {
 	raw, err := os.ReadFile(s.Path())
 	if err != nil {
@@ -101,20 +93,12 @@ func (s *Store) Load() (model.AppConfig, error) {
 		return model.AppConfig{}, fmt.Errorf("decrypt config: %w", err)
 	}
 
-	var cfg model.AppConfig
+	cfg := model.DefaultConfig()
 	if err := json.Unmarshal(plain, &cfg); err != nil {
 		s.backupCorrupt(raw)
 		return model.AppConfig{}, fmt.Errorf("unmarshal config: %w", err)
 	}
-	if cfg.Settings.Language != "en" && cfg.Settings.Language != "zh" {
-		cfg.Settings.Language = "zh"
-	}
-	if cfg.Settings.KeepAliveSec <= 0 {
-		cfg.Settings.KeepAliveSec = 5
-	}
-	if cfg.Settings.ProbeIntervalSec <= 0 {
-		cfg.Settings.ProbeIntervalSec = 30
-	}
+	cfg.Settings = cfg.Settings.Normalize()
 	if cfg.Gateways == nil {
 		cfg.Gateways = []model.GatewayConfig{}
 	}
@@ -162,31 +146,11 @@ func (s *Store) loadMasterKeyLocked() ([]byte, error) {
 		return s.cachedKey, nil
 	}
 
-	// 1. Prefer user-private local key file (.master.key, 0600) inside the OS config dir.
+	// Prefer user-private local key file (.master.key, 0600) inside the OS config dir.
 	keyPath := s.KeyPath()
 	if raw, err := os.ReadFile(keyPath); err == nil {
 		encoded := strings.TrimSpace(string(raw))
 		if key, decErr := base64.RawStdEncoding.DecodeString(encoded); decErr == nil && len(key) == 32 {
-			s.cachedKey = key
-			return key, nil
-		}
-	}
-
-	// 2. Optional legacy KeyStore fallback (e.g. upgrading from an earlier OS keyring build or tests).
-	if s.keyStore != nil {
-		encoded, err := s.keyStore.Get(secretName)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, errMasterKeyMissing
-			}
-			return nil, fmt.Errorf("key store get: %w", err)
-		}
-		encoded = strings.TrimSpace(encoded)
-		if key, decErr := base64.RawStdEncoding.DecodeString(encoded); decErr == nil && len(key) == 32 {
-			// Best-effort migration into local .master.key so future runs don't depend on OS keyring.
-			if mkErr := os.MkdirAll(s.dir, 0o700); mkErr == nil {
-				_ = writeFileAtomic(keyPath, []byte(encoded), 0o600)
-			}
 			s.cachedKey = key
 			return key, nil
 		}
@@ -224,9 +188,6 @@ func (s *Store) loadOrCreateMasterKey() ([]byte, error) {
 	}
 	if err := writeFileAtomic(s.KeyPath(), []byte(encoded), 0o600); err != nil {
 		return nil, fmt.Errorf("save master key: %w", err)
-	}
-	if s.keyStore != nil {
-		_ = s.keyStore.Set(secretName, encoded)
 	}
 	s.cachedKey = key
 	return key, nil

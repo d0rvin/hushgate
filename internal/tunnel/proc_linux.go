@@ -55,7 +55,7 @@ func findLinuxSocketInode(path string, checkRemote bool, srcIP netip.Addr, srcPo
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	wantSrcPort := fmt.Sprintf("%04X", srcPort)
 	wantDstPort := fmt.Sprintf("%04X", listenPort)

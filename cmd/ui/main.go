@@ -16,7 +16,7 @@ func main() {
 	// Store encrypted config + 0600 local master key in the standard per-OS user config
 	// directory (macOS ~/Library/Application Support/HushGate, Windows %AppData%\HushGate,
 	// Linux $XDG_CONFIG_HOME/HushGate) so ad-hoc signed / rebuilt upgrades always keep config.
-	cfgStore := store.New("", nil)
+	cfgStore := store.New("")
 	cfg, err := cfgStore.Load()
 	if err != nil {
 		log.Printf("hushgate: load config warning (%v), starting with defaults", err)

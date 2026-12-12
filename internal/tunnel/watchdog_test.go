@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/d0rvin/hushgate/internal/cert"
 	"github.com/d0rvin/hushgate/internal/model"
+	"github.com/d0rvin/hushgate/internal/noise"
 )
 
 type syncBuffer struct {
@@ -39,7 +39,7 @@ func TestNotifyNetworkOrWakePreservesHealthySession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen echo: %v", err)
 	}
-	defer echoLn.Close()
+	defer func() { _ = echoLn.Close() }()
 	go func() {
 		for {
 			c, err := echoLn.Accept()
@@ -47,23 +47,23 @@ func TestNotifyNetworkOrWakePreservesHealthySession(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
 	}()
 
 	// Start a HushGate relay server with captured logs to count accepted sessions.
-	id, tlsCert, err := cert.LoadOrGenerate(t.TempDir(), false)
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
 	if err != nil {
-		t.Fatalf("cert: %v", err)
+		t.Fatalf("noise: %v", err)
 	}
 	srvLogs := &syncBuffer{}
 	srv := NewServer(ServerConfig{
 		ListenAddr: "127.0.0.1:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  5 * time.Second,
 		Logger:     log.New(srvLogs, "", 0),
 	})
@@ -71,7 +71,7 @@ func TestNotifyNetworkOrWakePreservesHealthySession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start server: %v", err)
 	}
-	defer srv.Shutdown(t.Context())
+	defer func() { _ = srv.Shutdown(t.Context()) }()
 
 	// Pick a free local port for the forwarding rule.
 	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -83,12 +83,13 @@ func TestNotifyNetworkOrWakePreservesHealthySession(t *testing.T) {
 
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID:          "gw-1",
-		Name:        "local-gw",
-		Endpoint:    boundAddr.String(),
-		Path:        "/ws",
-		Fingerprint: id.Fingerprint,
-		Token:       id.Token,
+		ID:        "gw-1",
+		Name:      "local-gw",
+		TLS:       false,
+		Endpoint:  boundAddr.String(),
+		Path:      "/ws",
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
 	}}
 	cfg.Groups = []model.GroupConfig{{
 		ID:        "grp-1",
@@ -127,7 +128,7 @@ func TestNotifyNetworkOrWakePreservesHealthySession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial forwarded port: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	assertEcho := func(msg string) {
 		t.Helper()
@@ -172,18 +173,19 @@ func TestProbeOrReconnectWakesBackoffImmediately(t *testing.T) {
 	addr := tmpLn.Addr().String()
 	_ = tmpLn.Close()
 
-	id, tlsCert, err := cert.LoadOrGenerate(t.TempDir(), false)
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
 	if err != nil {
-		t.Fatalf("cert: %v", err)
+		t.Fatalf("noise: %v", err)
 	}
 
 	gwCfg := model.GatewayConfig{
-		ID:          "gw-backoff",
-		Name:        "backoff-gw",
-		Endpoint:    addr,
-		Path:        "/ws",
-		Fingerprint: id.Fingerprint,
-		Token:       id.Token,
+		ID:        "gw-backoff",
+		Name:      "backoff-gw",
+		TLS:       false,
+		Endpoint:  addr,
+		Path:      "/ws",
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
 	}
 	sess, err := NewGatewaySession(gwCfg, SessionOptions{
 		KeepAlive:        5 * time.Second,
@@ -211,13 +213,13 @@ func TestProbeOrReconnectWakesBackoffImmediately(t *testing.T) {
 		ListenAddr: addr,
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  5 * time.Second,
 	})
 	if _, err := srv.Start(); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
-	defer srv.Shutdown(t.Context())
+	defer func() { _ = srv.Shutdown(t.Context()) }()
 
 	start := time.Now()
 	if !sess.ProbeOrReconnect("OS network online", 500*time.Millisecond) {
@@ -238,16 +240,16 @@ func TestProbeOrReconnectWakesBackoffImmediately(t *testing.T) {
 }
 
 func TestProbeOrReconnectTearsDownBlackholedSession(t *testing.T) {
-	id, tlsCert, err := cert.LoadOrGenerate(t.TempDir(), false)
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
 	if err != nil {
-		t.Fatalf("cert: %v", err)
+		t.Fatalf("noise: %v", err)
 	}
 	srvLogs := &syncBuffer{}
 	srv := NewServer(ServerConfig{
 		ListenAddr: "127.0.0.1:0",
 		Path:       "/ws",
 		Token:      id.Token,
-		TLSCert:    tlsCert,
+		NoiseKey:   id.PrivateKey,
 		KeepAlive:  30 * time.Second, // long keepalive so only ProbeOrReconnect detects the blackhole
 		Logger:     log.New(srvLogs, "", 0),
 	})
@@ -255,14 +257,14 @@ func TestProbeOrReconnectTearsDownBlackholedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start server: %v", err)
 	}
-	defer srv.Shutdown(t.Context())
+	defer func() { _ = srv.Shutdown(t.Context()) }()
 
 	// Transparent TCP proxy that can blackhole the first connection (simulating a half-open socket after sleep).
 	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("proxy listen: %v", err)
 	}
-	defer proxyLn.Close()
+	defer func() { _ = proxyLn.Close() }()
 
 	var connNum atomic.Int32
 	blackholeFirst := make(chan struct{})
@@ -277,12 +279,12 @@ func TestProbeOrReconnectTearsDownBlackholedSession(t *testing.T) {
 			}
 			n := connNum.Add(1)
 			go func(client net.Conn, id int32) {
-				defer client.Close()
+				defer func() { _ = client.Close() }()
 				upstream, err := net.DialTimeout("tcp", srvAddr.String(), 3*time.Second)
 				if err != nil {
 					return
 				}
-				defer upstream.Close()
+				defer func() { _ = upstream.Close() }()
 
 				copyWithBlackhole := func(dst, src net.Conn) {
 					buf := make([]byte, 4096)
@@ -318,12 +320,13 @@ func TestProbeOrReconnectTearsDownBlackholedSession(t *testing.T) {
 	}()
 
 	gwCfg := model.GatewayConfig{
-		ID:          "gw-bh",
-		Name:        "blackhole-gw",
-		Endpoint:    proxyLn.Addr().String(),
-		Path:        "/ws",
-		Fingerprint: id.Fingerprint,
-		Token:       id.Token,
+		ID:        "gw-bh",
+		Name:      "blackhole-gw",
+		TLS:       false,
+		Endpoint:  proxyLn.Addr().String(),
+		Path:      "/ws",
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
 	}
 	sess, err := NewGatewaySession(gwCfg, SessionOptions{
 		KeepAlive:        30 * time.Second,
