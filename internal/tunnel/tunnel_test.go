@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -419,7 +418,7 @@ func TestNoiseAuthAndCIDRAllowlistSecurity(t *testing.T) {
 	}
 }
 
-func TestServerValidationStealthAndLegacyGateway(t *testing.T) {
+func TestServerValidationStealthAndInvalidGateway(t *testing.T) {
 	id, err := noise.Generate()
 	if err != nil {
 		t.Fatalf("noise.Generate: %v", err)
@@ -440,11 +439,11 @@ func TestServerValidationStealthAndLegacyGateway(t *testing.T) {
 		t.Fatalf("expected Start to fail with empty Token")
 	}
 
-	// Legacy v1 gateway (empty PublicKey) must fail with ErrLegacyV1Gateway.
+	// Gateway with missing PublicKey must fail validation in NewGatewaySession.
 	if _, err := tunnel.NewGatewaySession(model.GatewayConfig{
-		ID: "legacy", Name: "Legacy", Endpoint: "127.0.0.1:8443", Path: "/ws", Token: id.Token,
-	}, tunnel.SessionOptions{}); !errors.Is(err, tunnel.ErrLegacyV1Gateway) {
-		t.Fatalf("expected ErrLegacyV1Gateway, got %v", err)
+		ID: "bad-gw", Name: "Bad", Endpoint: "127.0.0.1:8443", Path: "/ws", Token: id.Token,
+	}, tunnel.SessionOptions{}); err == nil {
+		t.Fatalf("expected error for gateway with empty PublicKey")
 	}
 
 	// Stealth HTTP 404 checks + semaphore release verification (MaxConcurrentHandshakes=1 allows >=2 live sessions).
@@ -686,23 +685,23 @@ func TestInvalidMsg1ReleasesSemaphoreImmediatelyWithoutCloseHandshakeStall(t *te
 	}
 }
 
-func TestUpgradeIdleLegacyGatewayClearsStaleError(t *testing.T) {
+func TestUpdateIdleInvalidGatewayClearsStaleError(t *testing.T) {
 	id, err := noise.Generate()
 	if err != nil {
 		t.Fatalf("noise.Generate: %v", err)
 	}
 	cfg := model.DefaultConfig()
 	cfg.Gateways = []model.GatewayConfig{{
-		ID:       "gw-legacy",
-		Name:     "Legacy GW",
+		ID:       "gw-invalid",
+		Name:     "Invalid GW",
 		Endpoint: "127.0.0.1:8443",
 		Path:     "/ws",
 		Token:    "old-token",
 	}}
 	cfg.Groups = []model.GroupConfig{{
-		ID:        "grp-legacy",
-		Name:      "Legacy Grp",
-		GatewayID: "gw-legacy",
+		ID:        "grp-invalid",
+		Name:      "Invalid Grp",
+		GatewayID: "gw-invalid",
 		Enabled:   true,
 	}}
 
@@ -710,26 +709,26 @@ func TestUpgradeIdleLegacyGatewayClearsStaleError(t *testing.T) {
 	eng.Start()
 	defer eng.Stop()
 
-	// Initial reconcile records ErrLegacyV1Gateway on the legacy gateway.
-	st := eng.Snapshot().Gateways["gw-legacy"]
-	if st.State != model.GatewayUnreachable || !strings.Contains(st.LastError, "legacy v1") {
-		t.Fatalf("expected legacy v1 unreachable error, got %+v", st)
+	// Initial reconcile records an invalid public key error on the gateway.
+	st := eng.Snapshot().Gateways["gw-invalid"]
+	if st.State != model.GatewayUnreachable || !strings.Contains(st.LastError, "public key") {
+		t.Fatalf("expected invalid public key unreachable error, got %+v", st)
 	}
 
-	// Pause all so gateway is idle (not started during upgrade), then upgrade to v2 pairing code.
+	// Pause all so gateway is idle (not started during update), then update with a valid pairing code.
 	eng.SetPausedAll(true)
-	v2Code := protocol.FormatPairingCode(protocol.PairingInfo{
+	code := protocol.FormatPairingCode(protocol.PairingInfo{
 		Path:      "/ws",
 		PublicKey: id.PublicKey,
 		Token:     id.Token,
 	})
-	if _, err := eng.UpdateGatewayFromPairing("gw-legacy", "Upgraded GW", "127.0.0.1:8443", v2Code, false, false); err != nil {
+	if _, err := eng.UpdateGatewayFromPairing("gw-invalid", "Fixed GW", "127.0.0.1:8443", code, false, false); err != nil {
 		t.Fatalf("UpdateGatewayFromPairing: %v", err)
 	}
 
-	after := eng.Snapshot().Gateways["gw-legacy"]
+	after := eng.Snapshot().Gateways["gw-invalid"]
 	if after.State != model.GatewayStandby || after.LastError != "" {
-		t.Fatalf("expected stale legacy v1 error cleared on idle upgrade, got %+v", after)
+		t.Fatalf("expected stale error cleared on idle gateway update, got %+v", after)
 	}
 }
 

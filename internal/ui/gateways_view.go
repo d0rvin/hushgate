@@ -42,7 +42,6 @@ func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palet
 	mdui.Column(c).FillWidth().Gap(10).Children(func() {
 		for _, gw := range snap.Config.Gateways {
 			st := snap.Gateways[gw.ID]
-			isLegacy := gw.IsLegacyV1()
 			dotColor := th.TextMuted.Alpha(0.45)
 			stateLabel := a.tr("status.standby")
 			stateBg := pal.pillBg
@@ -62,9 +61,6 @@ func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palet
 				dotColor = th.TextMuted.Alpha(0.55)
 				stateLabel = a.tr("status.waiting")
 			}
-			if isLegacy {
-				dotColor = th.Warning
-			}
 
 			delKey := "gw:" + gw.ID
 
@@ -74,15 +70,12 @@ func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palet
 					mdui.Row(c).Gap(8).AlignItems(mdui.Center).Children(func() {
 						mdui.Box(c).Size(9, 9).Radius(5).Background(dotColor)
 						mdui.Text(c, gw.Name).FontSize(14).Bold().TextColor(th.Text)
-						switch {
-						case isLegacy:
-							softPill(c, a.tr("gateways.legacy_v1"), th.Warning.Alpha(0.14), th.Warning, mdui.Color{})
-						case gw.TLS:
+						if gw.TLS {
 							softPill(c, a.tr("gateways.tag_tls"), th.Accent.Alpha(0.12), th.Accent, mdui.Color{})
 							if gw.TLSInsecure {
 								softPill(c, a.tr("gateways.tag_insecure"), th.Warning.Alpha(0.14), th.Warning, mdui.Color{})
 							}
-						default:
+						} else {
 							softPill(c, a.tr("gateways.tag_direct"), pal.pillBg, th.TextMuted, pal.pillBorder)
 						}
 					})
@@ -114,16 +107,9 @@ func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palet
 				})
 
 				mdui.Column(c).Gap(3).PaddingLeft(17).Children(func() {
-					if isLegacy {
-						if gw.Endpoint != "" {
-							mdui.Text(c, gw.Endpoint).FontSize(12).TextColor(th.TextMuted)
-						}
-						mdui.Text(c, a.tr("err.legacy_v1")).FontSize(11).TextColor(th.Warning)
-					} else {
-						mdui.Text(c, gw.WSURL()).FontSize(12).TextColor(th.TextMuted)
-						if st.LastError != "" && st.State != model.GatewayConnected {
-							mdui.Text(c, a.friendlyNetError(st.LastError)).FontSize(11).TextColor(th.Warning)
-						}
+					mdui.Text(c, gw.WSURL()).FontSize(12).TextColor(th.TextMuted)
+					if st.LastError != "" && st.State != model.GatewayConnected {
+						mdui.Text(c, a.friendlyNetError(st.LastError)).FontSize(11).TextColor(th.Warning)
 					}
 				})
 			})
@@ -145,15 +131,11 @@ func (a *App) openGatewayModal(edit *model.GatewayConfig) {
 		a.gwFormAddr = edit.Endpoint
 		a.gwFormTLS = edit.TLS
 		a.gwFormTLSInsecure = edit.TLS && edit.TLSInsecure
-		if edit.IsLegacyV1() {
-			a.gwFormCode = ""
-		} else {
-			a.gwFormCode = protocol.FormatPairingCode(protocol.PairingInfo{
-				Path:      edit.Path,
-				PublicKey: edit.PublicKey,
-				Token:     edit.Token,
-			})
-		}
+		a.gwFormCode = protocol.FormatPairingCode(protocol.PairingInfo{
+			Path:      edit.Path,
+			PublicKey: edit.PublicKey,
+			Token:     edit.Token,
+		})
 	} else {
 		a.gwEditID = ""
 		a.gwFormName = ""

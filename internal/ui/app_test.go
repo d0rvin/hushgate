@@ -30,7 +30,6 @@ func TestMainWindowRenderCleanly(t *testing.T) {
 	cfg.Gateways = []model.GatewayConfig{
 		{ID: "gw-1", Name: "办公跳板机", Endpoint: "jump.corp.internal:8443", Path: "/ws", TLS: false, PublicKey: id1.PublicKey, Token: id1.Token},
 		{ID: "gw-2", Name: "反代入口", Endpoint: "tunnel.example.com", Path: "/ws-9f3a", TLS: true, TLSInsecure: true, PublicKey: id2.PublicKey, Token: id2.Token},
-		{ID: "gw-legacy", Name: "旧版网关", Endpoint: "old.corp.internal:8443", Path: "/ws", TLS: false, PublicKey: "", Token: "legacy-tok"},
 	}
 	cfg.Groups = []model.GroupConfig{
 		{
@@ -288,12 +287,12 @@ func TestMainWindowRenderCleanly(t *testing.T) {
 	app.toggleGroupExpanded("grp-2")
 	animTester.Frame()
 
-	// Render Gateway modal with valid v2 pairing code (both direct and TLS modes) and legacy v1 edit mode.
+	// Render Gateway modal with valid pairing code (TLS edit mode).
 	app.activeTab = "gateways"
 	gw2 := cfg.Gateways[1]
 	app.openGatewayModal(&gw2)
 	if !app.gwFormTLS || app.gwFormTLSDirty || app.gwFormAddr != "tunnel.example.com" || !strings.HasPrefix(app.gwFormCode, protocol.PairingCodePrefix) {
-		t.Fatalf("unexpected edit v2 gateway modal state: tls=%v dirty=%v addr=%q code=%q", app.gwFormTLS, app.gwFormTLSDirty, app.gwFormAddr, app.gwFormCode)
+		t.Fatalf("unexpected edit gateway modal state: tls=%v dirty=%v addr=%q code=%q", app.gwFormTLS, app.gwFormTLSDirty, app.gwFormAddr, app.gwFormCode)
 	}
 	if outDir := os.Getenv("HUSHGATE_SNAPSHOT_DIR"); outDir != "" {
 		editGWImg := mdui.Render(app.viewMainWindow, mainWindowWidth, mainWindowHeight, 1.5)
@@ -301,13 +300,6 @@ func TestMainWindowRenderCleanly(t *testing.T) {
 			_ = png.Encode(f, editGWImg)
 			_ = f.Close()
 		}
-	}
-	animTester.Frame()
-
-	gwLegacy := cfg.Gateways[2]
-	app.openGatewayModal(&gwLegacy)
-	if app.gwFormAddr != gwLegacy.Endpoint || app.gwFormCode != "" || app.gwFormTLS || app.gwFormTLSDirty {
-		t.Fatalf("expected legacy v1 gateway edit modal to keep endpoint, clear code, and reset TLS dirty, got tls=%v dirty=%v addr=%q code=%q", app.gwFormTLS, app.gwFormTLSDirty, app.gwFormAddr, app.gwFormCode)
 	}
 	animTester.Frame()
 	app.gwModalOpen = false
@@ -327,7 +319,6 @@ func TestValidateGatewayInputV2(t *testing.T) {
 	cfg.Gateways = []model.GatewayConfig{
 		{ID: "gw-tls", Name: "Proxy GW", Endpoint: "tunnel.example.com", Path: "/ws", TLS: true, PublicKey: id1.PublicKey, Token: id1.Token},
 		{ID: "gw-direct", Name: "Direct GW", Endpoint: "10.0.0.10:80", Path: "/ws", TLS: false, PublicKey: id1.PublicKey, Token: id1.Token},
-		{ID: "gw-legacy", Name: "Legacy GW", Endpoint: "legacy.example.com:8443", Path: "/ws", TLS: false, PublicKey: "", Token: "old"},
 	}
 	eng := tunnel.NewEngine(cfg, nil)
 	app := NewApp(eng)
@@ -355,13 +346,7 @@ func TestValidateGatewayInputV2(t *testing.T) {
 		t.Fatalf("expected val.uri_prefix, got addrErr=%q codeErr=%q", aErr, cErr)
 	}
 
-	// Legacy v1 pairing URI
-	legacyURI := "hg://wss/jump.corp.internal:8443/ws?fp=sha256:0000000000000000000000000000000000000000000000000000000000000000&tk=tok"
-	if _, _, _, _, cErr := app.validateGatewayInput(app.snap, "jump.corp.internal:8443", legacyURI, false, ""); cErr != app.tr("val.uri_legacy_v1") {
-		t.Fatalf("expected val.uri_legacy_v1, got %q", cErr)
-	}
-
-	// Valid new v2 address + pairing code
+	// Valid address + pairing code
 	ep, wsPath, info, aErr, cErr := app.validateGatewayInput(app.snap, "jump.corp.internal:8443", validCode, false, "")
 	if aErr != "" || cErr != "" || ep != "jump.corp.internal:8443" || wsPath != "/ws" || info.PublicKey != id2.PublicKey {
 		t.Fatalf("expected valid v2 input to succeed, got ep=%q path=%q info=%+v aErr=%q cErr=%q", ep, wsPath, info, aErr, cErr)
@@ -394,11 +379,6 @@ func TestValidateGatewayInputV2(t *testing.T) {
 		t.Fatalf("expected distinct TLS=true gateway on 10.0.0.10 to be allowed, got addrErr=%q codeErr=%q", aErr, cErr)
 	}
 
-	// Legacy v1 gateway entry should not block adding a fresh v2 gateway at the same endpoint
-	if _, _, _, aErr, cErr := app.validateGatewayInput(app.snap, "legacy.example.com:8443", validCode, false, ""); aErr != "" || cErr != "" {
-		t.Fatalf("expected legacy v1 entry not to block fresh v2 gateway, got addrErr=%q codeErr=%q", aErr, cErr)
-	}
-
 	// Auto-TLS on explicit :443 when user hasn't manually toggled TLS
 	app.openGatewayModal(nil)
 	app.gwFormAddr = "TUNNEL.EXAMPLE.COM:443"
@@ -427,7 +407,6 @@ func TestFriendlyNetErrorV2AndI18nParity(t *testing.T) {
 			raw     string
 			wantKey string
 		}{
-			{"legacy v1 gateway requires re-pairing", "err.legacy_v1"},
 			{"tls: failed to verify certificate: x509: certificate signed by unknown authority", "err.tls_verify"},
 			{"tls: first record does not look like a TLS handshake", "err.tls_verify"},
 			{"x509: certificate is valid for a.example.com, not b.example.com", "err.tls_verify"},
@@ -457,20 +436,17 @@ func TestFriendlyNetErrorV2AndI18nParity(t *testing.T) {
 		"val.addr_req",
 		"val.addr_invalid",
 		"val.uri_prefix",
-		"val.uri_legacy_v1",
 		"val.uri_incomplete",
 		"modal.gw_tls",
 		"modal.gw_tls_hint",
 		"modal.gw_tls_insecure",
 		"modal.gw_tls_insecure_hint",
 		"modal.gw_parsed_ok",
-		"err.legacy_v1",
 		"err.tls_verify",
 		"err.handshake_failed",
 		"gateways.tag_tls",
 		"gateways.tag_insecure",
 		"gateways.tag_direct",
-		"gateways.legacy_v1",
 		"settings.version",
 		"settings.version_desc",
 		"settings.commit",

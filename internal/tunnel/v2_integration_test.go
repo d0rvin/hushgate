@@ -3,8 +3,6 @@ package tunnel_test
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -36,7 +33,6 @@ import (
 	"github.com/d0rvin/hushgate/internal/model"
 	"github.com/d0rvin/hushgate/internal/noise"
 	"github.com/d0rvin/hushgate/internal/protocol"
-	"github.com/d0rvin/hushgate/internal/store"
 	"github.com/d0rvin/hushgate/internal/tunnel"
 )
 
@@ -1660,154 +1656,6 @@ func TestV2NoiseMaxFramesTriggersCleanReconnectRekey(t *testing.T) {
 	t.Logf("Verified MaxFrames=%d triggered automatic Noise reconnect/rekey (connectedCount=%d)", lowMaxFrames, connectedCount.Load())
 }
 
-func TestV2LegacyV1ConfigUpgradeEndToEnd(t *testing.T) {
-	// 1. Start a live v2 hushgate-server + TCP echo target.
-	_, id, backendAddr := startPlainV2Server(t, tunnel.ServerConfig{Path: "/ws"})
-
-	echoTarget, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen echo target: %v", err)
-	}
-	defer func() { _ = echoTarget.Close() }()
-	go func() {
-		for {
-			c, err := echoTarget.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer func() { _ = conn.Close() }()
-				_, _ = io.Copy(conn, conn)
-			}(c)
-		}
-	}()
-
-	// Reserve a free local port for the preserved legacy rule.
-	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	localPort := probeLn.Addr().(*net.TCPAddr).Port
-	_ = probeLn.Close()
-
-	// 2. Write a real encrypted legacy v1 config.hg on disk (with "fingerprint", without "public_key"/"tls").
-	dir := t.TempDir()
-	st := store.New(dir)
-	masterKey := make([]byte, 32)
-	if _, err := rand.Read(masterKey); err != nil {
-		t.Fatalf("rand masterKey: %v", err)
-	}
-	if err := os.WriteFile(st.KeyPath(), []byte(base64.RawStdEncoding.EncodeToString(masterKey)), 0o600); err != nil {
-		t.Fatalf("write .master.key: %v", err)
-	}
-
-	legacyJSON := fmt.Sprintf(`{
-		"version": 1,
-		"gateways": [{
-			"id": "gw-legacy-1",
-			"name": "Old Jump",
-			"endpoint": "127.0.0.1:18443",
-			"path": "/ws",
-			"fingerprint": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			"token": "hgt_old_v1_token"
-		}],
-		"groups": [{
-			"id": "grp-legacy-1",
-			"name": "Preserved Group",
-			"gateway_id": "gw-legacy-1",
-			"enabled": true,
-			"rules": [{
-				"id": "rule-legacy-1",
-				"name": "Preserved TCP Rule",
-				"proto": "tcp",
-				"local_host": "127.0.0.1",
-				"local_port": %d,
-				"remote_addr": %q,
-				"enabled": true
-			}]
-		}],
-		"settings": {
-			"language": "en",
-			"allow_lan": false,
-			"keepalive_sec": 2,
-			"probe_interval_sec": 30
-		}
-	}`, localPort, echoTarget.Addr().String())
-
-	ct := v2EncryptStoreConfig(t, masterKey, []byte(legacyJSON))
-	if err := os.WriteFile(st.Path(), ct, 0o600); err != nil {
-		t.Fatalf("write legacy config.hg: %v", err)
-	}
-
-	// 3. Load legacy config via store.Store -> non-destructive load, no .bak, IsLegacyV1() == true.
-	loaded, err := st.Load()
-	if err != nil {
-		t.Fatalf("Store.Load legacy v1 config: %v", err)
-	}
-	if _, err := os.Stat(st.Path() + ".bak"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy v1 load unexpectedly created .bak file")
-	}
-	if len(loaded.Gateways) != 1 || !loaded.Gateways[0].IsLegacyV1() {
-		t.Fatalf("expected legacy v1 gateway, got %+v", loaded.Gateways)
-	}
-	if len(loaded.Groups) != 1 || len(loaded.Groups[0].Rules) != 1 {
-		t.Fatalf("expected preserved group+rule, got %+v", loaded.Groups)
-	}
-
-	// 4. Start Engine with loaded v1 config: gateway reports ErrLegacyV1Gateway, no crash.
-	eng := tunnel.NewEngine(loaded, st)
-	eng.Start()
-	defer eng.Stop()
-
-	snap := eng.Snapshot()
-	gwSt := snap.Gateways["gw-legacy-1"]
-	if gwSt.State != model.GatewayUnreachable || !strings.Contains(gwSt.LastError, "legacy v1") {
-		t.Fatalf("expected legacy v1 unreachable status, got %+v", gwSt)
-	}
-	if snap.Rules["rule-legacy-1"].Listening {
-		t.Fatalf("legacy rule should not be listening before upgrade")
-	}
-
-	// 5. Re-pair legacy gateway in-place with v2 pairing code -> Engine auto-connects & activates preserved rule!
-	v2Code := protocol.FormatPairingCode(protocol.PairingInfo{
-		Path:      "/ws",
-		PublicKey: id.PublicKey,
-		Token:     id.Token,
-	})
-	if _, err := eng.UpdateGatewayFromPairing("gw-legacy-1", "Upgraded v2 Jump", backendAddr, v2Code, false, false); err != nil {
-		t.Fatalf("UpdateGatewayFromPairing: %v", err)
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		s := eng.Snapshot()
-		if s.Gateways["gw-legacy-1"].State == model.GatewayConnected && s.Rules["rule-legacy-1"].Listening {
-			break
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	after := eng.Snapshot()
-	if after.Gateways["gw-legacy-1"].State != model.GatewayConnected || !after.Rules["rule-legacy-1"].Listening {
-		t.Fatalf("upgraded gateway did not activate preserved rule: gw=%+v rule=%+v",
-			after.Gateways["gw-legacy-1"], after.Rules["rule-legacy-1"])
-	}
-
-	// Forward live TCP data through the preserved rule's local port!
-	v2VerifyTCPEcho(t, fmt.Sprintf("127.0.0.1:%d", localPort), "legacy-v1-upgraded-to-v2-end-to-end")
-
-	// 6. Reload config from disk with a fresh Store to confirm v2 persistence.
-	reloaded, err := store.New(dir).Load()
-	if err != nil {
-		t.Fatalf("reload upgraded config: %v", err)
-	}
-	if len(reloaded.Gateways) != 1 || reloaded.Gateways[0].IsLegacyV1() || reloaded.Gateways[0].PublicKey != id.PublicKey {
-		t.Fatalf("reloaded gateway mismatch: %+v", reloaded.Gateways)
-	}
-	if len(reloaded.Groups) != 1 || len(reloaded.Groups[0].Rules) != 1 || reloaded.Groups[0].Rules[0].LocalPort != localPort {
-		t.Fatalf("reloaded groups/rules mismatch: %+v", reloaded.Groups)
-	}
-}
-
 // ============================================================================
 // FOCUS 2: High-Throughput 1 TiB End-to-End Forwarding Stress Test (TLS: true)
 // ============================================================================
@@ -2585,25 +2433,4 @@ func (lw *v2LockedWriter) Write(p []byte) (int, error) {
 	lw.mu.Lock()
 	defer lw.mu.Unlock()
 	return lw.w.Write(p)
-}
-
-func v2EncryptStoreConfig(t *testing.T, key, plain []byte) []byte {
-	t.Helper()
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		t.Fatalf("aes.NewCipher: %v", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		t.Fatalf("cipher.NewGCM: %v", err)
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		t.Fatalf("rand.Read: %v", err)
-	}
-	const magic = "HGV1"
-	out := make([]byte, 0, len(magic)+len(nonce)+len(plain)+gcm.Overhead())
-	out = append(out, magic...)
-	out = append(out, nonce...)
-	return gcm.Seal(out, nonce, plain, []byte(magic))
 }

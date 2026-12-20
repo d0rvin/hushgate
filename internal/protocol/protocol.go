@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -46,11 +45,7 @@ const (
 	MaxUDPDatagramSize = 65527 // covers both IPv4 (65507) and IPv6 (65527) max UDP payloads
 )
 
-// ErrLegacyV1PairingURI is returned when ParsePairingCode detects a legacy v1 pairing URI
-// (e.g. hg://wss/...?fp=... without a v2 pk parameter).
-var ErrLegacyV1PairingURI = errors.New("legacy v1 pairing URI is not supported")
-
-// PairingInfo encodes the server-issued credentials for a HushGate v2 gateway.
+// PairingInfo encodes the server-issued credentials for a HushGate gateway.
 // The server address (host[:port]) and outer TLS flag are configured separately
 // on the client so pairing codes never need manual IP substitution.
 type PairingInfo struct {
@@ -101,9 +96,6 @@ func ParsePairingCode(raw string) (PairingInfo, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return PairingInfo{}, errors.New("pairing code is empty")
-	}
-	if isLegacyV1PairingURI(trimmed) {
-		return PairingInfo{}, ErrLegacyV1PairingURI
 	}
 
 	compact := stripASCIIWhitespace(trimmed)
@@ -211,27 +203,6 @@ func ResolvePairingPath(pairingPath, addrPathOverride string) string {
 		return normalizePath(addrPathOverride)
 	}
 	return normalizePath(pairingPath)
-}
-
-func isLegacyV1PairingURI(s string) bool {
-	lower := strings.ToLower(s)
-	if !strings.HasPrefix(lower, "hg://") {
-		return false
-	}
-	if qIdx := strings.IndexByte(s, '?'); qIdx >= 0 {
-		rawQuery := s[qIdx+1:]
-		if hashIdx := strings.IndexByte(rawQuery, '#'); hashIdx >= 0 {
-			rawQuery = rawQuery[:hashIdx]
-		}
-		if q, err := url.ParseQuery(rawQuery); err == nil {
-			fp := strings.TrimSpace(q.Get("fp"))
-			pk := strings.TrimSpace(q.Get("pk"))
-			if fp != "" && pk == "" {
-				return true
-			}
-		}
-	}
-	return strings.HasPrefix(lower, "hg://wss/")
 }
 
 func stripASCIIWhitespace(s string) string {

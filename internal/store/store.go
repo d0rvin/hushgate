@@ -67,9 +67,6 @@ func (s *Store) KeyPath() string {
 }
 
 // Load reads and decrypts AppConfig from config.hg.
-// Legacy v1 configs (whose gateways carry a "fingerprint" field and lack "public_key"/"tls")
-// are unmarshaled non-destructively so groups and rules stay intact; those gateways remain
-// identifiable via GatewayConfig.IsLegacyV1() for UI re-pairing guidance.
 func (s *Store) Load() (model.AppConfig, error) {
 	raw, err := os.ReadFile(s.Path())
 	if err != nil {

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -141,9 +140,6 @@ func (a *App) validatePairingCode(raw string) (protocol.PairingInfo, string) {
 	}
 	info, err := protocol.ParsePairingCode(s)
 	if err != nil {
-		if errors.Is(err, protocol.ErrLegacyV1PairingURI) {
-			return protocol.PairingInfo{}, a.tr("val.uri_legacy_v1")
-		}
 		if strings.Contains(strings.ToLower(err.Error()), "must start with hg_") {
 			return protocol.PairingInfo{}, a.tr("val.uri_prefix")
 		}
@@ -162,7 +158,7 @@ func (a *App) validateGatewayInput(snap model.Snapshot, addrRaw, codeRaw string,
 	wsPath = protocol.ResolvePairingPath(info.Path, pathOv)
 	wantKey := protocol.CanonicalKey(endpoint, wsPath, useTLS)
 	for _, gw := range snap.Config.Gateways {
-		if gw.ID == editGWID || gw.IsLegacyV1() {
+		if gw.ID == editGWID {
 			continue
 		}
 		if protocol.CanonicalKey(gw.Endpoint, gw.Path, gw.TLS) == wantKey {
@@ -242,8 +238,6 @@ func (a *App) friendlyNetError(raw string) string {
 		return ""
 	}
 	switch {
-	case strings.Contains(s, "legacy v1"):
-		return a.tr("err.legacy_v1")
 	case strings.Contains(s, "x509:") || strings.Contains(s, "certificate") || strings.Contains(s, "tls:"):
 		return a.tr("err.tls_verify")
 	case strings.Contains(s, "allow-cidr") || strings.Contains(s, "denied by"):

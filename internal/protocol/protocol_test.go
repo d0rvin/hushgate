@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
-	"errors"
 	"strings"
 	"testing"
 
@@ -129,23 +128,6 @@ func TestPairingCodeRoundTrip(t *testing.T) {
 	}
 }
 
-func TestParsePairingCodeLegacyV1Detection(t *testing.T) {
-	fp := "sha256:" + strings.Repeat("a1", 32)
-	legacyURIs := []string{
-		"hg://wss/1.2.3.4:8443/ws?fp=" + fp + "&tk=hgt_old",
-		"hg://WSS/jump.corp.internal:8443/ws?fp=" + fp + "&tk=hgt_old",
-		"hg://wss/[2001:db8::1]:8443/ws?fp=" + fp + "&tk=hgt_old",
-		"hg://1.2.3.4:8443/ws?fp=" + fp + "&tk=hgt_old",
-		"  HG://wss/10.0.0.1:8443/ws?fp=" + fp + "&tk=hgt_old  ",
-	}
-	for _, raw := range legacyURIs {
-		_, err := protocol.ParsePairingCode(raw)
-		if !errors.Is(err, protocol.ErrLegacyV1PairingURI) {
-			t.Fatalf("ParsePairingCode(%q) err = %v, want ErrLegacyV1PairingURI", raw, err)
-		}
-	}
-}
-
 func TestParsePairingCodeValidationErrors(t *testing.T) {
 	pk, tk := testNoiseIdentity(t)
 	validCode := protocol.FormatPairingCode(protocol.PairingInfo{Path: "/ws", PublicKey: pk, Token: tk})
@@ -202,7 +184,7 @@ func TestParsePairingCodeValidationErrors(t *testing.T) {
 		{"whitespace only", "   \n\t  "},
 		{"prefix only", protocol.PairingCodePrefix},
 		{"https url", "https://example.com/ws"},
-		{"old hg:// with pk", "hg://1.2.3.4:8443/ws?pk=" + pk + "&tk=" + tk},
+		{"hg scheme url", "hg://1.2.3.4:8443/ws?pk=" + pk + "&tk=" + tk},
 		{"wrong prefix", "hg2_" + strings.TrimPrefix(validCode, protocol.PairingCodePrefix)},
 		{"padded base64", validCode + "="},
 		{"invalid base64 chars", protocol.PairingCodePrefix + "not!valid+base64/chars"},
@@ -222,9 +204,6 @@ func TestParsePairingCodeValidationErrors(t *testing.T) {
 			_, err := protocol.ParsePairingCode(tc.raw)
 			if err == nil {
 				t.Fatalf("expected ParsePairingCode(%q) to fail", tc.raw)
-			}
-			if errors.Is(err, protocol.ErrLegacyV1PairingURI) {
-				t.Fatalf("ParsePairingCode(%q) unexpectedly returned ErrLegacyV1PairingURI", tc.raw)
 			}
 		})
 	}

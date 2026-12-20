@@ -21,10 +21,6 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// ErrLegacyV1Gateway is returned when a stored gateway lacks a v2 Noise static public key
-// and must be re-paired against a v2 hushgate-server.
-var ErrLegacyV1Gateway = errors.New("legacy v1 gateway requires re-pairing")
-
 // SessionOptions controls GatewaySession keepalive, backoff, dial/handshake timeouts, TLS roots, and grace timings.
 type SessionOptions struct {
 	KeepAlive        time.Duration  // defaults to 5s
@@ -85,9 +81,6 @@ type GatewaySession struct {
 }
 
 func NewGatewaySession(cfg model.GatewayConfig, opts SessionOptions) (*GatewaySession, error) {
-	if cfg.IsLegacyV1() {
-		return nil, ErrLegacyV1Gateway
-	}
 	if _, _, err := noise.ParsePublicKey(cfg.PublicKey); err != nil {
 		return nil, fmt.Errorf("gateway %q public key: %w", cfg.Name, err)
 	}

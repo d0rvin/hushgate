@@ -41,11 +41,6 @@ type GatewayConfig struct {
 	Token       string `json:"token"`                  // 256-bit pre-shared token
 }
 
-// IsLegacyV1 reports whether this gateway entry was saved by v1 (lacks a v2 Noise public key).
-func (g GatewayConfig) IsLegacyV1() bool {
-	return strings.TrimSpace(g.PublicKey) == ""
-}
-
 // WSURL returns the resolved WebSocket dial URL (wss:// when TLS is enabled, ws:// otherwise).
 func (g GatewayConfig) WSURL() string {
 	p := strings.TrimSpace(g.Path)

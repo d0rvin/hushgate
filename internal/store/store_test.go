@@ -73,14 +73,14 @@ func TestEncryptedStoreRoundTrip(t *testing.T) {
 		t.Fatalf("loaded gateway count mismatch: %+v", loaded.Gateways)
 	}
 	gw1 := loaded.Gateways[0]
-	if !gw1.TLS || !gw1.TLSInsecure || gw1.PublicKey != cfg.Gateways[0].PublicKey || gw1.Token != "hgt_super_secret_token" || gw1.IsLegacyV1() {
+	if !gw1.TLS || !gw1.TLSInsecure || gw1.PublicKey != cfg.Gateways[0].PublicKey || gw1.Token != "hgt_super_secret_token" {
 		t.Fatalf("loaded gw-1 mismatch: %+v", gw1)
 	}
 	if gw1.WSURL() != "wss://jump.internal:8443/ws" {
 		t.Fatalf("gw-1 WSURL = %q, want wss://jump.internal:8443/ws", gw1.WSURL())
 	}
 	gw2 := loaded.Gateways[1]
-	if gw2.TLS || gw2.PublicKey != cfg.Gateways[1].PublicKey || gw2.IsLegacyV1() {
+	if gw2.TLS || gw2.PublicKey != cfg.Gateways[1].PublicKey {
 		t.Fatalf("loaded gw-2 mismatch: %+v", gw2)
 	}
 	if gw2.WSURL() != "ws://10.0.0.10:8443/ws" {
@@ -232,12 +232,10 @@ func encryptTestConfig(t *testing.T, key, plain []byte) []byte {
 	return gcm.Seal(out, nonce, plain, []byte(magic))
 }
 
-func TestLoadLegacyV1ConfigPreservesGroupsAndRules(t *testing.T) {
+func TestLoadConfigDefaultsOmittedAdvancedSettings(t *testing.T) {
 	dir := t.TempDir()
 	st := store.New(dir)
 
-	// Write a valid 32-byte master key and an encrypted v1 AppConfig JSON
-	// containing the legacy "fingerprint" field without "public_key" or "tls".
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatalf("rand.Read: %v", err)
@@ -246,23 +244,23 @@ func TestLoadLegacyV1ConfigPreservesGroupsAndRules(t *testing.T) {
 		t.Fatalf("write master key: %v", err)
 	}
 
-	legacyJSON := `{
+	rawJSON := `{
 		"version": 1,
 		"gateways": [
 			{
-				"id": "gw-v1",
-				"name": "Legacy Jump",
-				"endpoint": "jump.legacy.internal:8443",
+				"id": "gw-1",
+				"name": "Jump",
+				"endpoint": "jump.internal:8443",
 				"path": "/ws",
-				"fingerprint": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-				"token": "hgt_legacy_v1_token"
+				"public_key": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+				"token": "hgt_token"
 			}
 		],
 		"groups": [
 			{
-				"id": "grp-legacy",
+				"id": "grp-1",
 				"name": "Prod Services",
-				"gateway_id": "gw-v1",
+				"gateway_id": "gw-1",
 				"enabled": true,
 				"rules": [
 					{
@@ -273,14 +271,6 @@ func TestLoadLegacyV1ConfigPreservesGroupsAndRules(t *testing.T) {
 						"local_port": 15432,
 						"remote_addr": "10.1.2.3:5432",
 						"enabled": true
-					},
-					{
-						"id": "r-udp",
-						"name": "DNS",
-						"proto": "udp",
-						"local_port": 15353,
-						"remote_addr": "10.1.2.4:53",
-						"enabled": false
 					}
 				]
 			}
@@ -293,55 +283,24 @@ func TestLoadLegacyV1ConfigPreservesGroupsAndRules(t *testing.T) {
 		}
 	}`
 
-	ct := encryptTestConfig(t, key, []byte(legacyJSON))
+	ct := encryptTestConfig(t, key, []byte(rawJSON))
 	if err := os.WriteFile(st.Path(), ct, 0o600); err != nil {
-		t.Fatalf("write legacy config.hg: %v", err)
+		t.Fatalf("write config.hg: %v", err)
 	}
 
 	loaded, err := st.Load()
 	if err != nil {
-		t.Fatalf("Load legacy v1 config: %v", err)
+		t.Fatalf("Load config: %v", err)
 	}
 	if _, err := os.Stat(st.Path() + ".bak"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy v1 load must not create corrupt backup, stat err=%v", err)
+		t.Fatalf("load must not create corrupt backup, stat err=%v", err)
 	}
-
-	if len(loaded.Gateways) != 1 {
-		t.Fatalf("expected 1 gateway, got %d", len(loaded.Gateways))
-	}
-	gw := loaded.Gateways[0]
-	if !gw.IsLegacyV1() {
-		t.Fatalf("expected legacy v1 gateway IsLegacyV1() == true, got false: %+v", gw)
-	}
-	if gw.TLS {
-		t.Fatalf("expected legacy v1 gateway TLS == false, got true")
-	}
-	if gw.PublicKey != "" {
-		t.Fatalf("expected empty PublicKey on legacy v1 gateway, got %q", gw.PublicKey)
-	}
-	if gw.ID != "gw-v1" || gw.Name != "Legacy Jump" || gw.Endpoint != "jump.legacy.internal:8443" || gw.Path != "/ws" || gw.Token != "hgt_legacy_v1_token" {
-		t.Fatalf("legacy gateway fields corrupted: %+v", gw)
-	}
-	if gw.WSURL() != "ws://jump.legacy.internal:8443/ws" {
-		t.Fatalf("legacy gateway WSURL() = %q, want ws://jump.legacy.internal:8443/ws", gw.WSURL())
-	}
-
-	if len(loaded.Groups) != 1 || loaded.Groups[0].ID != "grp-legacy" || loaded.Groups[0].GatewayID != "gw-v1" || !loaded.Groups[0].Enabled {
-		t.Fatalf("legacy groups corrupted: %+v", loaded.Groups)
-	}
-	if len(loaded.Groups[0].Rules) != 2 {
-		t.Fatalf("expected 2 rules preserved, got %d", len(loaded.Groups[0].Rules))
-	}
-	if loaded.Groups[0].Rules[0].LocalPort != 15432 || loaded.Groups[0].Rules[0].RemoteAddr != "10.1.2.3:5432" {
-		t.Fatalf("rule 0 corrupted: %+v", loaded.Groups[0].Rules[0])
-	}
-	if loaded.Groups[0].Rules[1].LocalPort != 15353 || loaded.Groups[0].Rules[1].Proto != model.ProtoUDP {
-		t.Fatalf("rule 1 corrupted: %+v", loaded.Groups[0].Rules[1])
+	if len(loaded.Gateways) != 1 || len(loaded.Groups) != 1 || len(loaded.Groups[0].Rules) != 1 {
+		t.Fatalf("loaded gateways/groups mismatch: %+v", loaded)
 	}
 	if loaded.Settings.Language != "en" || !loaded.Settings.AllowLAN || loaded.Settings.KeepAliveSec != 7 || loaded.Settings.ProbeIntervalSec != 45 {
 		t.Fatalf("settings corrupted: %+v", loaded.Settings)
 	}
-	// Newly added advanced settings default cleanly when omitted in legacy configs.
 	if loaded.Settings.HandshakeTimeoutSec != model.DefaultHandshakeTimeoutSec ||
 		loaded.Settings.MaxBackoffSec != model.DefaultMaxBackoffSec ||
 		loaded.Settings.ReconnectGraceSec != model.DefaultReconnectGraceSec ||
