@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,13 +66,16 @@ type App struct {
 	engine *tunnel.Engine
 	icons  StatusIcons
 
-	mu         sync.RWMutex
-	snap       model.Snapshot
-	connSnap   model.ConnSnapshot
-	lastHealth model.HealthState
+	mu             sync.RWMutex
+	refreshMu      sync.Mutex
+	refreshPending atomic.Bool
+	snap           model.Snapshot
+	connSnap       model.ConnSnapshot
+	lastHealth     model.HealthState
 
-	mainWin *mygo.Window
-	tray    *mygo.Tray
+	mainWin  *mygo.Window
+	tray     *mygo.Tray
+	trayMenu *mygo.Menu
 
 	// Pure UI state (mutated on the UI thread).
 	activeTab      string  // "groups" | "gateways" | "connections" | "logs" | "settings"
@@ -83,8 +87,9 @@ type App struct {
 	connFilter     string
 
 	// Toast banner shown in the main window.
-	toastMsg   string
-	toastUntil time.Time
+	toastMsg       string
+	toastUntil     time.Time
+	startupWarning string
 
 	// Lightweight 2-step inline delete confirmation (3s window, no heavy alert popup).
 	confirmDeleteKey   string
@@ -94,20 +99,21 @@ type App struct {
 	groupModalOpen     bool
 	groupEditID        string
 	groupFormName      string
-	groupFormGWLabel   string
+	groupFormGWID      string
 	groupFormNameDirty bool
 	groupFormSubmitted bool
 	groupFormErr       string
 
 	// Rule modal state (create & edit).
-	ruleModalOpen       bool
-	ruleModalGroupID    string
-	ruleEditID          string
-	ruleFormName        string
-	ruleFormProtoIdx    int // 0=TCP, 1=UDP, 2=TCP+UDP
-	ruleFormLocalPort   string
-	ruleFormRemoteHost  string
-	ruleFormRemotePort  string
+	ruleModalOpen          bool
+	ruleModalGroupID       string
+	ruleEditID             string
+	ruleFormName           string
+	ruleFormProtoIdx       int // 0=TCP, 1=UDP, 2=TCP+UDP
+	ruleFormLocalPort      string
+	ruleFormRemoteHost     string
+	ruleFormPrevRemoteHost string
+	ruleFormRemotePort     string
 	ruleLocalPortDirty  bool
 	ruleRemoteHostDirty bool
 	ruleRemotePortDirty bool
@@ -173,6 +179,12 @@ func NewApp(engine *tunnel.Engine) *App {
 	}
 }
 
+// SetStartupWarning schedules a user-visible warning banner once the main window starts
+// (for example, when persisted configuration failed to load and fell back to defaults).
+func (a *App) SetStartupWarning(msg string) {
+	a.startupWarning = msg
+}
+
 // Run initializes MyGo windows, tray icon, OS wake/network bridges, and runs the UI event loop.
 func (a *App) Run() error {
 	mygo.App.SetName("HushGate")
@@ -204,6 +216,11 @@ func (a *App) Run() error {
 			a.engine.Start()
 		}
 		a.refreshFromEngine()
+		if a.startupWarning != "" {
+			msg := a.startupWarning
+			a.startupWarning = ""
+			a.showToastFor(msg, 5*time.Second)
+		}
 		go a.trafficRefreshLoop()
 	})
 
@@ -268,20 +285,31 @@ func (a *App) setupTrayAndWindows() {
 		},
 	})
 
-	tray, err := mygo.NewTray(mygo.TrayOptions{
+	a.trayMenu = trayMenu
+	a.syncTrayMenuLabels(trayMenu)
+
+	trayOpts := mygo.TrayOptions{
 		ID:             "hushgate-tray",
 		Icon:           a.icons.TrayFor(a.lastHealth),
 		IconIsTemplate: a.icons.TrayIsTemplate(),
 		ToolTip:        "HushGate",
-	})
+	}
+	if runtime.GOOS == "linux" {
+		// Linux AppIndicator never emits OnRightClick and PopUpMenu is a no-op;
+		// keep the context menu persistently attached and refresh it on state changes.
+		trayOpts.Menu = trayMenu
+	}
+	tray, err := mygo.NewTray(trayOpts)
 	if err == nil {
 		a.tray = tray
-		tray.OnRightClick(func() {
-			a.syncTrayMenuLabels(trayMenu)
-			tray.SetMenu(trayMenu)
-			tray.PopUpMenu()
-			tray.SetMenu(nil)
-		})
+		if runtime.GOOS != "linux" {
+			tray.OnRightClick(func() {
+				a.syncTrayMenuLabels(trayMenu)
+				tray.SetMenu(trayMenu)
+				tray.PopUpMenu()
+				tray.SetMenu(nil)
+			})
+		}
 
 		tray.OnClick(func() {
 			a.showMainWindow()
@@ -321,10 +349,31 @@ func (a *App) syncTrayMenuLabels(menu *mygo.Menu) {
 }
 
 func (a *App) refreshFromEngine() {
+	if a.mainWin != nil {
+		if !a.refreshPending.CompareAndSwap(false, true) {
+			return
+		}
+		a.mainWin.Update(func() {
+			// Clear the coalescing flag BEFORE reading Snapshot so any concurrent engine
+			// notification arriving during applyEngineRefresh schedules a follow-up turn.
+			a.refreshPending.Store(false)
+			a.applyEngineRefresh()
+		})
+		return
+	}
+	a.applyEngineRefresh()
+}
+
+func (a *App) applyEngineRefresh() {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+
 	snap := a.engine.Snapshot()
 	cs := a.engine.ConnSnapshot()
 	a.mu.Lock()
 	prevHealth := a.lastHealth
+	prevLang := a.snap.Config.Settings.Language
+	prevPaused := a.snap.PausedAll
 	a.snap = snap
 	a.connSnap = cs
 	a.lastHealth = snap.Health
@@ -335,8 +384,12 @@ func (a *App) refreshFromEngine() {
 			_ = a.tray.SetIcon(a.icons.TrayFor(snap.Health), a.icons.TrayIsTemplate())
 		}
 		a.tray.SetToolTip(a.trayTooltip(snap))
+		if runtime.GOOS == "linux" && a.trayMenu != nil &&
+			(snap.Config.Settings.Language != prevLang || snap.PausedAll != prevPaused) {
+			a.syncTrayMenuLabels(a.trayMenu)
+			a.tray.SetMenu(a.trayMenu)
+		}
 	}
-	a.repaintAll()
 }
 
 func (a *App) refreshConnections() {
@@ -441,13 +494,17 @@ func (a *App) repaintAll() {
 }
 
 func (a *App) trayTooltip(s model.Snapshot) string {
+	lang := "zh"
+	if s.Config.Settings.Language == "en" {
+		lang = "en"
+	}
 	switch s.Health {
 	case model.HealthActive:
-		return fmt.Sprintf("HushGate · %d %s", s.ActivePortCount, a.tr("tray.tip_active"))
+		return fmt.Sprintf("HushGate · %d %s", s.ActivePortCount, i18n.T(lang, "tray.tip_active"))
 	case model.HealthReconnecting:
-		return "HushGate · " + a.tr("status.reconnecting")
+		return "HushGate · " + i18n.T(lang, "status.reconnecting")
 	default:
-		return "HushGate · " + a.tr("status.standby")
+		return "HushGate · " + i18n.T(lang, "status.standby")
 	}
 }
 
@@ -470,10 +527,14 @@ func (a *App) tr(key string) string {
 }
 
 func (a *App) showToast(msg string) {
+	a.showToastFor(msg, 2*time.Second)
+}
+
+func (a *App) showToastFor(msg string, d time.Duration) {
 	a.toastMsg = msg
-	a.toastUntil = time.Now().Add(2 * time.Second)
+	a.toastUntil = time.Now().Add(d)
 	go func() {
-		time.Sleep(2100 * time.Millisecond)
+		time.Sleep(d + 100*time.Millisecond)
 		a.repaintAll()
 	}()
 }

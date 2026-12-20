@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/d0rvin/hushgate/internal/model"
@@ -352,6 +354,170 @@ func TestGatewayWSURLNormalization(t *testing.T) {
 	for _, tc := range cases {
 		if got := tc.gw.WSURL(); got != tc.want {
 			t.Fatalf("WSURL(%+v) = %q, want %q", tc.gw, got, tc.want)
+		}
+	}
+}
+
+func TestSaveNeverOverwritesCorruptMasterKey(t *testing.T) {
+	dir := t.TempDir()
+	st1 := store.New(dir)
+
+	cfg := model.DefaultConfig()
+	cfg.Gateways = append(cfg.Gateways, model.GatewayConfig{
+		ID: "gw-1", Name: "dev01", Endpoint: "10.0.0.1:8443", Path: "/ws", Token: "secret_tok",
+	})
+	if err := st1.Save(cfg); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+	origCfgBytes, err := os.ReadFile(st1.Path())
+	if err != nil {
+		t.Fatalf("read config.hg: %v", err)
+	}
+
+	corruptKey := []byte("corrupt-not-valid-base64!!!")
+	if err := os.WriteFile(st1.KeyPath(), corruptKey, 0o600); err != nil {
+		t.Fatalf("corrupt .master.key: %v", err)
+	}
+
+	st2 := store.New(dir)
+	if _, err := st2.Load(); err == nil {
+		t.Fatalf("expected Load to fail with corrupt .master.key")
+	}
+	if err := st2.Save(model.DefaultConfig()); err == nil {
+		t.Fatalf("expected Save to fail instead of overwriting corrupt .master.key")
+	}
+	gotKey, err := os.ReadFile(st2.KeyPath())
+	if err != nil || !bytes.Equal(gotKey, corruptKey) {
+		t.Fatalf(".master.key was overwritten or lost: err=%v got=%q", err, gotKey)
+	}
+	gotCfg, err := os.ReadFile(st2.Path())
+	if err != nil || !bytes.Equal(gotCfg, origCfgBytes) {
+		t.Fatalf("config.hg was modified despite invalid master key: err=%v", err)
+	}
+}
+
+func TestSaveNeverOverwritesUnreadableMasterKey(t *testing.T) {
+	dir := t.TempDir()
+	st1 := store.New(dir)
+
+	if err := st1.Save(model.DefaultConfig()); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+	// Replace .master.key with a directory so os.ReadFile returns a non-ErrNotExist error on all OSes.
+	if err := os.Remove(st1.KeyPath()); err != nil {
+		t.Fatalf("remove .master.key: %v", err)
+	}
+	if err := os.Mkdir(st1.KeyPath(), 0o700); err != nil {
+		t.Fatalf("mkdir .master.key: %v", err)
+	}
+
+	st2 := store.New(dir)
+	if _, err := st2.Load(); err == nil {
+		t.Fatalf("expected Load to fail when .master.key cannot be read")
+	}
+	if err := st2.Save(model.DefaultConfig()); err == nil {
+		t.Fatalf("expected Save to fail when .master.key read returns non-ErrNotExist error")
+	}
+	info, err := os.Stat(st2.KeyPath())
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected unreadable .master.key path to remain untouched, err=%v info=%v", err, info)
+	}
+}
+
+func TestCorruptBackupFallsBackToTimestampedWhenBakExists(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	corrupt1 := []byte("HGV1-corrupt-first-payload-123456789012345678901234567890")
+	if err := os.WriteFile(st.Path(), corrupt1, 0o600); err != nil {
+		t.Fatalf("write corrupt1: %v", err)
+	}
+	if _, err := st.Load(); err == nil {
+		t.Fatalf("expected first corrupt Load to fail")
+	}
+	bak1, err := os.ReadFile(st.Path() + ".bak")
+	if err != nil || !bytes.Equal(bak1, corrupt1) {
+		t.Fatalf("expected config.hg.bak to equal corrupt1, err=%v", err)
+	}
+
+	corrupt2 := []byte("HGV1-corrupt-second-payload-abcdefghijklmnopqrstuvwxyz012345")
+	if err := os.WriteFile(st.Path(), corrupt2, 0o600); err != nil {
+		t.Fatalf("write corrupt2: %v", err)
+	}
+	if _, err := st.Load(); err == nil {
+		t.Fatalf("expected second corrupt Load to fail")
+	}
+
+	// Original config.hg.bak must remain untouched.
+	stillBak1, err := os.ReadFile(st.Path() + ".bak")
+	if err != nil || !bytes.Equal(stillBak1, corrupt1) {
+		t.Fatalf("config.hg.bak was clobbered: err=%v", err)
+	}
+
+	// A timestamped config.hg.bak.<ts> sibling must hold corrupt2.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	foundTS := false
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "config.hg.bak.") {
+			raw, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if readErr == nil && bytes.Equal(raw, corrupt2) {
+				foundTS = true
+				break
+			}
+		}
+	}
+	if !foundTS {
+		t.Fatalf("expected timestamped config.hg.bak.<ts> containing corrupt2")
+	}
+
+	// BackupExisting should return the already-created backup without creating duplicates.
+	bakPath, err := st.BackupExisting()
+	if err != nil || bakPath == "" {
+		t.Fatalf("BackupExisting failed: path=%q err=%v", bakPath, err)
+	}
+}
+
+func TestConcurrentSavesAtomicAndLeaveNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cfg := model.DefaultConfig()
+			cfg.Settings.KeepAliveSec = 5 + idx
+			if err := st.Save(cfg); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Save failed: %v", err)
+	}
+
+	loaded, err := store.New(dir).Load()
+	if err != nil {
+		t.Fatalf("Load after concurrent saves failed: %v", err)
+	}
+	if loaded.Settings.KeepAliveSec < 5 || loaded.Settings.KeepAliveSec > 14 {
+		t.Fatalf("unexpected KeepAliveSec after concurrent saves: %d", loaded.Settings.KeepAliveSec)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") || strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("stray temp file left behind: %s", e.Name())
 		}
 	}
 }

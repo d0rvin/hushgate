@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"errors"
 	"image/png"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -649,5 +651,361 @@ func TestAdvancedSettingsExpandCollapseAnimation(t *testing.T) {
 	if !ok || math.Abs(float64(finalVerRect.Y-closedVerRect.Y)) > 0.5 {
 		t.Fatalf("expected version card to return to closed Y=%.1f, got Y=%.1f (ok=%v)",
 			closedVerRect.Y, finalVerRect.Y, ok)
+	}
+}
+
+type failingPersister struct {
+	mu    sync.Mutex
+	err   error
+	calls int
+}
+
+func (f *failingPersister) Save(model.AppConfig) error {
+	f.mu.Lock()
+	f.calls++
+	err := f.err
+	f.mu.Unlock()
+	return err
+}
+
+func (f *failingPersister) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestGroupModalGatewaySelectDisambiguatesSameEndpoint(t *testing.T) {
+	id1, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+	id2, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Gateways = []model.GatewayConfig{
+		{ID: "gw-app1", Name: "edge.example.com", Endpoint: "edge.example.com", Path: "/app1", TLS: true, PublicKey: id1.PublicKey, Token: id1.Token},
+		{ID: "gw-app2", Name: "edge.example.com", Endpoint: "edge.example.com", Path: "/app2", TLS: true, PublicKey: id2.PublicKey, Token: id2.Token},
+		{ID: "gw-direct", Name: "edge.example.com", Endpoint: "edge.example.com", Path: "/app1", TLS: false, PublicKey: id1.PublicKey, Token: id1.Token},
+	}
+	cfg.Groups = []model.GroupConfig{
+		{ID: "grp-1", Name: "Existing", GatewayID: "gw-app1", Enabled: true},
+	}
+
+	eng := tunnel.NewEngine(cfg, nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.snap.Config.Settings.Language = "en"
+	app.activeTab = "groups"
+
+	// Editing Existing group bound to gw-app1 must retain gw-app1 (not silently rebind to last matching label).
+	editCopy := cfg.Groups[0]
+	app.openCreateGroupModal(app.snap, &editCopy)
+	if app.groupFormGWID != "gw-app1" {
+		t.Fatalf("expected groupFormGWID=gw-app1, got %q", app.groupFormGWID)
+	}
+
+	tt := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight)
+	tt.Frame()
+
+	lbl1 := gatewayOptionLabel(cfg.Gateways[0])
+	lbl2 := gatewayOptionLabel(cfg.Gateways[1])
+	lbl3 := gatewayOptionLabel(cfg.Gateways[2])
+	if lbl1 == lbl2 || lbl1 == lbl3 || lbl2 == lbl3 {
+		t.Fatalf("expected distinct gateway option labels, got %q / %q / %q", lbl1, lbl2, lbl3)
+	}
+	if !tt.HasText(lbl1) {
+		t.Fatalf("expected trigger to display %q", lbl1)
+	}
+
+	// Open popup and verify all three disambiguated gateway URLs appear, then select gw-app2.
+	if err := tt.Click(lbl1); err != nil {
+		t.Fatalf("click gateway select trigger: %v", err)
+	}
+	if !tt.HasText(lbl2) || !tt.HasText(lbl3) {
+		t.Fatalf("expected popup to list %q and %q", lbl2, lbl3)
+	}
+	if err := tt.Click(lbl2); err != nil {
+		t.Fatalf("select second gateway option %q: %v", lbl2, err)
+	}
+	if app.groupFormGWID != "gw-app2" {
+		t.Fatalf("expected groupFormGWID=gw-app2 after click, got %q", app.groupFormGWID)
+	}
+
+	// Switch back to first gateway gw-app1 and click Save to verify gw-app1 is selectable and persisted.
+	if err := tt.Click(lbl2); err != nil {
+		t.Fatalf("re-open gateway select trigger: %v", err)
+	}
+	if err := tt.Click(lbl1); err != nil {
+		t.Fatalf("select first gateway option %q: %v", lbl1, err)
+	}
+	if app.groupFormGWID != "gw-app1" {
+		t.Fatalf("expected groupFormGWID=gw-app1 after selecting first option, got %q", app.groupFormGWID)
+	}
+	if err := tt.Click(app.tr("modal.save")); err != nil {
+		t.Fatalf("click Save on group modal: %v", err)
+	}
+	gotGroups := eng.Snapshot().Config.Groups
+	if len(gotGroups) != 1 || gotGroups[0].GatewayID != "gw-app1" {
+		t.Fatalf("expected saved group to stay bound to gw-app1, got %+v", gotGroups)
+	}
+}
+
+func TestChildPortCardPausedGroupAndProtoBothBindErrors(t *testing.T) {
+	id1, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate() failed: %v", err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Settings.Language = "en"
+	cfg.Gateways = []model.GatewayConfig{
+		{ID: "gw-1", Name: "Jump", Endpoint: "jump.internal:8443", Path: "/ws", PublicKey: id1.PublicKey, Token: id1.Token},
+	}
+	cfg.Groups = []model.GroupConfig{
+		{
+			ID: "grp-paused", Name: "Paused Group", GatewayID: "gw-1", Enabled: false,
+			Rules: []model.RuleConfig{
+				{ID: "r-stale", Name: "Stale Probe", Proto: model.ProtoTCP, LocalPort: 19100, RemoteAddr: "10.0.0.1:80", Enabled: true},
+			},
+		},
+		{
+			ID: "grp-active", Name: "Active Group", GatewayID: "gw-1", Enabled: true,
+			Rules: []model.RuleConfig{
+				{ID: "r-both-bind", Name: "Partial Bind", Proto: model.ProtoBoth, LocalPort: 19200, RemoteAddr: "10.0.0.2:53", Enabled: true},
+				{ID: "r-both-refused", Name: "Probe Refused", Proto: model.ProtoBoth, LocalPort: 19201, RemoteAddr: "10.0.0.3:53", Enabled: true},
+			},
+		},
+	}
+
+	eng := tunnel.NewEngine(cfg, nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.snap.Gateways["gw-1"] = model.GatewayStatus{ID: "gw-1", State: model.GatewayConnected, RTTMs: 12}
+	app.snap.Rules["r-stale"] = model.RuleStatus{
+		RuleID: "r-stale", ListenAddr: "127.0.0.1:19100", Listening: false,
+		Probed: true, Reachable: false, LastError: "connection refused",
+	}
+	app.snap.Rules["r-both-bind"] = model.RuleStatus{
+		RuleID: "r-both-bind", ListenAddr: "127.0.0.1:19200", Listening: true,
+		Probed: true, Reachable: true, RTTMs: 10,
+		LastError: `listen udp "127.0.0.1:19200": bind: address already in use`,
+	}
+	app.snap.Rules["r-both-refused"] = model.RuleStatus{
+		RuleID: "r-both-refused", ListenAddr: "127.0.0.1:19201", Listening: true,
+		Probed: true, Reachable: false, LastError: "connection refused",
+	}
+	app.activeTab = "groups"
+
+	// 1. Paused group with stale probe error must show Paused, never Port Busy.
+	app.expandOnlyGroup("grp-paused")
+	tt := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight)
+	tt.Frame()
+	if !tt.HasText(app.tr("status.paused")) {
+		t.Fatalf("expected paused group rule to display %q", app.tr("status.paused"))
+	}
+	if tt.HasText(app.tr("status.port_in_use")) || tt.HasText(app.tr("status.port_denied")) {
+		t.Fatalf("paused group rule with stale probe error must not display port bind error")
+	}
+
+	// 2. Globally paused active group with stale probe error must also show Paused.
+	app.snap.PausedAll = true
+	app.snap.Rules["r-both-refused"] = model.RuleStatus{
+		RuleID: "r-both-refused", ListenAddr: "127.0.0.1:19201", Listening: false,
+		Probed: true, Reachable: false, LastError: "connection refused",
+	}
+	app.expandOnlyGroup("grp-active")
+	tt.Frame()
+	if !tt.HasText(app.tr("status.paused")) {
+		t.Fatalf("expected globally paused group rules to display %q", app.tr("status.paused"))
+	}
+	if tt.HasText(app.tr("status.port_in_use")) {
+		t.Fatalf("globally paused group rule must not display %q", app.tr("status.port_in_use"))
+	}
+
+	// 3. Active ProtoBoth: partial UDP bind error shows Port Busy; probe-refused still shows Refused.
+	app.snap.PausedAll = false
+	app.snap.Rules["r-both-refused"] = model.RuleStatus{
+		RuleID: "r-both-refused", ListenAddr: "127.0.0.1:19201", Listening: true,
+		Probed: true, Reachable: false, LastError: "connection refused",
+	}
+	tt.Frame()
+	if !tt.HasText(app.tr("status.port_in_use")) {
+		t.Fatalf("expected ProtoBoth partial bind failure to display %q", app.tr("status.port_in_use"))
+	}
+	if !tt.HasText(app.tr("status.refused")) {
+		t.Fatalf("expected ProtoBoth probe-refused rule to still display %q", app.tr("status.refused"))
+	}
+}
+
+func TestRemoteHostAutoSplitPasteVsTyping(t *testing.T) {
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+
+	// Typing bare IPv6 addresses whose second hextet starts with a digit must NEVER split.
+	for _, typed := range []string{"2001:4860::8888", "2001:0db8::1", "fe80:0::1", "fd00:1::1", "10.0.0.1:8080"} {
+		prev := ""
+		for _, r := range typed {
+			cur := prev + string(r)
+			if h, p, ok := app.maybeAutoSplitRemoteHost(prev, cur); ok {
+				t.Fatalf("single-char typing %q -> %q unexpectedly auto-split into (%q, %q)", prev, cur, h, p)
+			}
+			prev = cur
+		}
+	}
+
+	// Pasting full host:port or [ipv6]:port (into empty field or replacing previous host) MUST split.
+	pasteCases := []struct {
+		prev     string
+		cur      string
+		wantHost string
+		wantPort string
+	}{
+		{"", "10.20.1.15:9030", "10.20.1.15", "9030"},
+		{"", "[2001:db8::1]:8080", "2001:db8::1", "8080"},
+		{"old-host.corp.internal", "10.0.0.1:80", "10.0.0.1", "80"},
+		{"10.20.1.15", "10.20.1.15:9030", "10.20.1.15", "9030"},
+	}
+	for _, tc := range pasteCases {
+		h, p, ok := app.maybeAutoSplitRemoteHost(tc.prev, tc.cur)
+		if !ok || h != tc.wantHost || p != tc.wantPort {
+			t.Fatalf("paste %q -> %q: got (%q, %q, %v), want (%q, %q, true)",
+				tc.prev, tc.cur, h, p, ok, tc.wantHost, tc.wantPort)
+		}
+	}
+
+	// Pasting a bare IPv6 address must NOT split.
+	if h, p, ok := app.maybeAutoSplitRemoteHost("", "2001:4860::8888"); ok {
+		t.Fatalf("pasting bare IPv6 unexpectedly split into (%q, %q)", h, p)
+	}
+}
+
+func TestPersistErrorToastsAndAdvancedSaveRetry(t *testing.T) {
+	cfg := model.DefaultConfig()
+	cfg.Settings.Language = "zh"
+	fp := &failingPersister{err: errors.New("disk full")}
+	eng := tunnel.NewEngine(cfg, fp)
+	app := NewApp(eng)
+	eng.Subscribe(func() { app.refreshFromEngine() })
+	app.activeTab = "settings"
+
+	tt := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight+520)
+	tt.Frame()
+
+	// Switching language when persistence fails must surface err.save_failed toast.
+	if err := tt.Click("English"); err != nil {
+		t.Fatalf("click English segment: %v", err)
+	}
+	if app.toastMsg != app.tr("err.save_failed") {
+		t.Fatalf("expected save_failed toast on SetLanguage persist error, got %q", app.toastMsg)
+	}
+
+	// Advanced settings: trigger a failed save, then confirm Save button remains enabled for retry
+	// even if parsed == curNorm (because advFormErr != "").
+	if err := tt.Click(app.tr("settings.adv_title")); err != nil {
+		t.Fatalf("expand advanced settings card: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+
+	callsBefore := fp.Calls()
+	app.advHandshakeSec = "12"
+	tt.Frame()
+	if err := tt.Click(app.tr("modal.save")); err != nil {
+		t.Fatalf("click Save after editing handshake timeout: %v", err)
+	}
+	if fp.Calls() <= callsBefore {
+		t.Fatalf("expected Save to invoke persister, calls=%d", fp.Calls())
+	}
+	if app.advFormErr != app.tr("err.save_failed") {
+		t.Fatalf("expected advFormErr=%q after failed save, got %q", app.tr("err.save_failed"), app.advFormErr)
+	}
+
+	// On the next frame, even when parsed matches snap.Config.Settings.Normalize(),
+	// Save must stay clickable while advFormErr != "".
+	callsBeforeRetry := fp.Calls()
+	tt.Frame()
+	if err := tt.Click(app.tr("modal.save")); err != nil {
+		t.Fatalf("expected Save button to stay clickable when advFormErr is set: %v", err)
+	}
+	if fp.Calls() == callsBeforeRetry && app.advFormErr != "" {
+		t.Fatalf("expected retry click on Save to invoke saveAdvanced (button appeared disabled)")
+	}
+}
+
+func TestModelValidateRuleAndBindPermissionError(t *testing.T) {
+	// Invalid remote addresses and protocols must be rejected by model.ValidateRule.
+	badRules := []model.RuleConfig{
+		{LocalPort: 8080, RemoteAddr: ":80", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: ":", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:abc", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:+80", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:0", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:99999", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:80", Proto: model.Protocol("icmp")},
+	}
+	for _, r := range badRules {
+		if err := model.ValidateRule(r); err == nil {
+			t.Fatalf("expected ValidateRule(%+v) to fail", r)
+		}
+	}
+
+	goodRules := []model.RuleConfig{
+		{LocalPort: 8080, RemoteAddr: "10.0.0.1:80", Proto: model.ProtoTCP},
+		{LocalPort: 8080, RemoteAddr: "[2001:db8::1]:443", Proto: model.ProtoBoth},
+		{LocalPort: 8080, RemoteAddr: "db.internal:5432", Proto: ""},
+	}
+	for _, r := range goodRules {
+		if err := model.ValidateRule(r); err != nil {
+			t.Fatalf("expected ValidateRule(%+v) to pass, got %v", r, err)
+		}
+	}
+
+	// Non-bind "forbidden"/"permission denied" errors must NOT be classified as local port bind errors.
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.snap.Config.Settings.Language = "en"
+	for _, raw := range []string{
+		"proxyconnect tcp: Forbidden",
+		"dial tcp 10.0.0.1:443: connect: permission denied",
+		"http proxy returned 403 Forbidden",
+	} {
+		if isBindPermissionError(raw) {
+			t.Fatalf("expected %q NOT to classify as bind permission error", raw)
+		}
+		if got := app.friendlyNetError(raw); got == app.tr("err.port_bind_denied") {
+			t.Fatalf("expected friendlyNetError(%q) != err.port_bind_denied, got %q", raw, got)
+		}
+	}
+}
+
+func TestConcurrentRefreshFromEngineHeadless(t *testing.T) {
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+	eng.Subscribe(func() { app.refreshFromEngine() })
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				eng.SetPausedAll((idx+j)%2 == 0)
+				app.refreshFromEngine()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	eng.SetPausedAll(true)
+	if !app.snapshot().PausedAll {
+		t.Fatalf("expected final snapshot to reflect PausedAll=true")
+	}
+	eng.SetPausedAll(false)
+	if app.snapshot().PausedAll {
+		t.Fatalf("expected final snapshot to reflect PausedAll=false")
 	}
 }

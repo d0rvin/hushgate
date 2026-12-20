@@ -98,7 +98,9 @@ func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palet
 								mdui.Text(c, a.tr("groups.confirm_delete")).FontSize(11).Bold().TextColor(th.Danger).NoWrap()
 							})
 							if confirmPill.Clicked() && a.armOrConfirmDelete(delKey) {
-								_ = a.engine.DeleteGateway(gw.ID)
+								if err := a.engine.DeleteGateway(gw.ID); err != nil {
+									a.showToast(a.tr("err.save_failed"))
+								}
 							}
 						} else if iconBtn(c, "rmgw-"+gw.ID, 28, a.icons.ActTrash, a.tr("gateways.delete")) {
 							a.armOrConfirmDelete(delKey)

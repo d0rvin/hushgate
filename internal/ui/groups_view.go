@@ -188,7 +188,9 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 						mdui.Text(c, a.tr("groups.confirm_delete")).FontSize(11).Bold().TextColor(th.Danger).NoWrap()
 					})
 					if confirmPill.Clicked() && a.armOrConfirmDelete(delKey) {
-						_ = a.engine.DeleteGroup(grp.ID)
+						if err := a.engine.DeleteGroup(grp.ID); err != nil {
+							a.showToast(a.tr("err.save_failed"))
+						}
 					}
 				} else if iconBtn(c, "rmgrp-"+grp.ID, 28, a.icons.ActTrash, a.tr("groups.delete")) {
 					a.armOrConfirmDelete(delKey)
@@ -197,7 +199,9 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 				mdui.Box(c).Width(4)
 				on := grp.Enabled && !snap.PausedAll
 				if mdui.Switch(c, &on).Changed() {
-					_ = a.engine.SetGroupEnabled(grp.ID, on)
+					if err := a.engine.SetGroupEnabled(grp.ID, on); err != nil {
+						a.showToast(a.tr("err.save_failed"))
+					}
 				}
 				mdui.Box(c).Width(2)
 
@@ -267,7 +271,7 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 	statusTip := ""
 
 	switch {
-	case !rule.Enabled:
+	case !rule.Enabled || (!grpActive && !grpReconnecting && !grpWaiting):
 		statusText = a.tr("status.paused")
 	case grpReconnecting:
 		dotColor = th.Warning
@@ -277,7 +281,16 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 		dotColor = th.TextMuted.Alpha(0.55)
 		statusText = a.tr("status.standby")
 	case live:
-		if rs.Probed && !rs.Reachable && rule.NormalizedProto() != model.ProtoUDP {
+		if rule.NormalizedProto() == model.ProtoBoth && rs.LastError != "" && isLocalBindError(rs.LastError) {
+			dotColor = th.Danger
+			if isBindPermissionError(rs.LastError) {
+				statusText = a.tr("status.port_denied")
+			} else {
+				statusText = a.tr("status.port_in_use")
+			}
+			statusColor = th.Danger
+			statusTip = a.friendlyNetError(rs.LastError)
+		} else if rs.Probed && !rs.Reachable && rule.NormalizedProto() != model.ProtoUDP {
 			dotColor = th.Danger
 			statusText = a.tr("status.refused")
 			statusColor = th.Danger
@@ -365,14 +378,18 @@ func (a *App) renderChildPortCard(c *mdui.Context, snap model.Snapshot, pal pale
 					toggleTip = a.tr("groups.enable")
 				}
 				if iconBtn(c, "tg-"+rule.ID, 24, toggleIcon, toggleTip) {
-					_ = a.engine.ToggleRule(groupID, rule.ID)
+					if err := a.engine.ToggleRule(groupID, rule.ID); err != nil {
+						a.showToast(a.tr("err.save_failed"))
+					}
 				}
 				if a.isDeleteArmed(delKey) {
 					confirmPill := mdui.Box(c).Padding(2, 7).Radius(6).Background(th.Danger.Alpha(0.14)).Cursor(mdui.CursorPointer).Children(func() {
 						mdui.Text(c, a.tr("groups.confirm_delete")).FontSize(11).Bold().TextColor(th.Danger).NoWrap()
 					})
 					if confirmPill.Clicked() && a.armOrConfirmDelete(delKey) {
-						_ = a.engine.DeleteRule(groupID, rule.ID)
+						if err := a.engine.DeleteRule(groupID, rule.ID); err != nil {
+							a.showToast(a.tr("err.save_failed"))
+						}
 					}
 				} else if iconBtn(c, "rm-"+rule.ID, 24, a.icons.ActTrash, a.tr("groups.delete")) {
 					a.armOrConfirmDelete(delKey)
@@ -389,15 +406,11 @@ func (a *App) openCreateGroupModal(snap model.Snapshot, edit *model.GroupConfig)
 	if edit != nil {
 		a.groupEditID = edit.ID
 		a.groupFormName = edit.Name
-		a.groupFormGWLabel = gatewayLabelByID(snap.Config.Gateways, edit.GatewayID)
+		a.groupFormGWID = gatewayIDOrDefault(snap.Config.Gateways, edit.GatewayID)
 	} else {
 		a.groupEditID = ""
 		a.groupFormName = ""
-		if len(snap.Config.Gateways) > 0 {
-			a.groupFormGWLabel = gatewayOptionLabel(snap.Config.Gateways[0])
-		} else {
-			a.groupFormGWLabel = ""
-		}
+		a.groupFormGWID = gatewayIDOrDefault(snap.Config.Gateways, "")
 	}
 	a.groupModalOpen = true
 }
@@ -407,20 +420,15 @@ func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot) {
 		return
 	}
 	th := c.Theme()
-	options := make([]string, 0, len(snap.Config.Gateways))
-	labelToID := make(map[string]string, len(snap.Config.Gateways))
-	for _, gw := range snap.Config.Gateways {
-		lbl := gatewayOptionLabel(gw)
-		options = append(options, lbl)
-		labelToID[lbl] = gw.ID
-	}
+	gateways := snap.Config.Gateways
+	a.groupFormGWID = gatewayIDOrDefault(gateways, a.groupFormGWID)
 
 	nameErr := ""
 	if a.groupFormNameDirty || a.groupFormSubmitted {
 		nameErr = a.validateGroupName(snap, a.groupFormName, a.groupEditID)
 	}
 	gwErr := ""
-	if a.groupFormSubmitted && len(options) == 0 {
+	if a.groupFormSubmitted && len(gateways) == 0 {
 		gwErr = a.tr("modal.group_need_gw")
 	}
 
@@ -429,10 +437,10 @@ func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot) {
 		if a.validateGroupName(snap, a.groupFormName, a.groupEditID) != "" {
 			return
 		}
-		if len(options) == 0 {
+		if len(gateways) == 0 {
 			return
 		}
-		gwID := labelToID[a.groupFormGWLabel]
+		gwID := gatewayIDOrDefault(gateways, a.groupFormGWID)
 		grp, err := a.engine.UpsertGroup(a.groupEditID, strings.TrimSpace(a.groupFormName), gwID)
 		if err != nil {
 			a.groupFormErr = a.tr("err.save_failed")
@@ -461,7 +469,7 @@ func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot) {
 			}).FillWidth().Error(nameErr)
 
 			mdui.Field(c, a.tr("modal.group_gw"), func() {
-				if len(options) == 0 {
+				if len(gateways) == 0 {
 					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(8).Children(func() {
 						mdui.Text(c, a.tr("modal.group_need_gw")).FontSize(12).TextColor(th.Warning)
 						if mdui.Button(c, a.tr("gateways.add")).Clicked() {
@@ -470,7 +478,47 @@ func (a *App) renderGroupModal(c *mdui.Context, snap model.Snapshot) {
 						}
 					})
 				} else {
-					mdui.Select(c, &a.groupFormGWLabel, options).FillWidth()
+					selectedLabel := ""
+					for _, gw := range gateways {
+						if gw.ID == a.groupFormGWID {
+							selectedLabel = gatewayOptionLabel(gw)
+							break
+						}
+					}
+					sel := mdui.SelectBase[string](c, &a.groupFormGWID)
+					trig := sel.Trigger.FillWidth().
+						Padding(th.Space(1.5), th.Space(3.5)).Gap(th.Space(1.5)).Radius(th.Radius).
+						Justify(mdui.SpaceBetween).AlignItems(mdui.Center).
+						Background(th.Surface).TextColor(th.Text).Border(1, th.Border).
+						Cursor(mdui.CursorPointer)
+					if trig.Pressed() {
+						trig.Background(th.SurfacePressed)
+					} else if trig.Hovered() {
+						trig.Background(th.SurfaceHover)
+					}
+					trig.Children(func() {
+						mdui.Text(c, selectedLabel).Grow(1).MinWidth(0).SingleLine()
+						mdui.Icon(c, a.icons.ActChevronRight).FontSize(12).TextColor(th.TextMuted).Rotate(90)
+					})
+					sel.Popup(func(panel mdui.Element) {
+						panel.Margin(th.Space(1), 0, 0, 0).Padding(th.Space(1)).Radius(th.Radius+2).
+							Background(th.Background).Border(1, th.Border).
+							Shadow(0, 6, 20, 0, mdui.RGBA(0, 0, 0, 0.18))
+						mdui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
+							for _, gw := range gateways {
+								item := sel.Item(gw.ID).Padding(th.Space(1.5), th.Space(2.5)).Radius(th.Radius).Cursor(mdui.CursorPointer)
+								switch {
+								case item.Highlighted():
+									item.Background(th.Accent).TextColor(th.AccentText)
+								case gw.ID == a.groupFormGWID:
+									item.Background(th.Surface)
+								}
+								item.Children(func() {
+									mdui.Text(c, gatewayOptionLabel(gw)).SingleLine()
+								})
+							}
+						})
+					})
 				}
 			}).FillWidth().Error(gwErr)
 
@@ -512,6 +560,7 @@ func (a *App) openRuleModal(groupID string, edit *model.RuleConfig) {
 			a.ruleFormRemoteHost = edit.RemoteAddr
 			a.ruleFormRemotePort = ""
 		}
+		a.ruleFormPrevRemoteHost = a.ruleFormRemoteHost
 		switch edit.NormalizedProto() {
 		case model.ProtoUDP:
 			a.ruleFormProtoIdx = 1
@@ -526,6 +575,7 @@ func (a *App) openRuleModal(groupID string, edit *model.RuleConfig) {
 		a.ruleFormProtoIdx = 0
 		a.ruleFormLocalPort = ""
 		a.ruleFormRemoteHost = ""
+		a.ruleFormPrevRemoteHost = ""
 		a.ruleFormRemotePort = ""
 	}
 	a.ruleModalOpen = true
@@ -627,11 +677,12 @@ func (a *App) renderRuleModal(c *mdui.Context, snap model.Snapshot) {
 				mdui.Field(c, a.tr("modal.rule_rhost"), func() {
 					inp := mdui.TextInput(c, &a.ruleFormRemoteHost).FillWidth().OnSubmit(submit)
 					if inp.Changed() {
-						if h, p, ok := tryAutoSplitHostPort(a.ruleFormRemoteHost); ok {
+						if h, p, ok := a.maybeAutoSplitRemoteHost(a.ruleFormPrevRemoteHost, a.ruleFormRemoteHost); ok {
 							a.ruleFormRemoteHost = h
 							a.ruleFormRemotePort = p
 							a.ruleRemotePortDirty = true
 						}
+						a.ruleFormPrevRemoteHost = a.ruleFormRemoteHost
 						a.ruleRemoteHostDirty = true
 						a.ruleFormErr = ""
 					}
@@ -681,17 +732,17 @@ func groupMatchesQuery(g model.GroupConfig, q string) bool {
 }
 
 func gatewayOptionLabel(gw model.GatewayConfig) string {
-	return fmt.Sprintf("%s (%s)", gw.Name, gw.Endpoint)
+	return fmt.Sprintf("%s (%s)", gw.Name, gw.WSURL())
 }
 
-func gatewayLabelByID(gws []model.GatewayConfig, id string) string {
+func gatewayIDOrDefault(gws []model.GatewayConfig, id string) string {
 	for _, gw := range gws {
 		if gw.ID == id {
-			return gatewayOptionLabel(gw)
+			return gw.ID
 		}
 	}
 	if len(gws) > 0 {
-		return gatewayOptionLabel(gws[0])
+		return gws[0].ID
 	}
 	return ""
 }

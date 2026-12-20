@@ -114,6 +114,38 @@ func tryAutoSplitHostPort(raw string) (host, port string, ok bool) {
 	return h, p, true
 }
 
+// maybeAutoSplitRemoteHost applies tryAutoSplitHostPort only when the edit looks like a
+// multi-character paste (insertedRuneCount > 1) and the split host is valid, so typing
+// bare IPv6 addresses (e.g. 2001:4860::8888) or manual host:port character-by-character
+// never hijacks the Remote Host / Remote Port inputs.
+func (a *App) maybeAutoSplitRemoteHost(prev, cur string) (host, port string, ok bool) {
+	if insertedRuneCount(prev, cur) <= 1 {
+		return "", "", false
+	}
+	h, p, splitOK := tryAutoSplitHostPort(cur)
+	if !splitOK {
+		return "", "", false
+	}
+	if a.validateRemoteHost(h) != "" {
+		return "", "", false
+	}
+	return h, p, true
+}
+
+func insertedRuneCount(prev, cur string) int {
+	pr := []rune(prev)
+	cr := []rune(cur)
+	prefix := 0
+	for prefix < len(pr) && prefix < len(cr) && pr[prefix] == cr[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(pr)-prefix && suffix < len(cr)-prefix && pr[len(pr)-1-suffix] == cr[len(cr)-1-suffix] {
+		suffix++
+	}
+	return len(cr) - prefix - suffix
+}
+
 func (a *App) validateRuleName(name string) string {
 	if utf8.RuneCountInString(strings.TrimSpace(name)) > 40 {
 		return a.tr("val.rule_name_long")
@@ -224,10 +256,24 @@ func (a *App) validateAdvancedSettingsForm(base model.Settings) (model.Settings,
 
 func isBindPermissionError(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.Contains(s, "bind") && !strings.Contains(s, "listen") {
+		return false
+	}
 	return strings.Contains(s, "permission denied") ||
 		strings.Contains(s, "access is denied") ||
 		strings.Contains(s, "access permissions") ||
 		strings.Contains(s, "forbidden")
+}
+
+func isLocalBindError(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return isBindPermissionError(s) ||
+		strings.Contains(s, "address already in use") ||
+		strings.Contains(s, "only one usage of each socket") ||
+		strings.Contains(s, "listen tcp") ||
+		strings.Contains(s, "listen udp") ||
+		strings.Contains(s, "resolve local tcp") ||
+		strings.Contains(s, "resolve local udp")
 }
 
 // friendlyNetError translates raw Go / OS network errors into concise localized text

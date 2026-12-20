@@ -93,10 +93,12 @@ func (a *App) renderSettingsView(c *mdui.Context, snap model.Snapshot, pal palet
 				langIdx = 1
 			}
 			if mdui.Segmented(c, &langIdx, "简体中文", "English").Changed() {
+				lang := "zh"
 				if langIdx == 1 {
-					_ = a.engine.SetLanguage("en")
-				} else {
-					_ = a.engine.SetLanguage("zh")
+					lang = "en"
+				}
+				if err := a.engine.SetLanguage(lang); err != nil {
+					a.showToast(a.tr("err.save_failed"))
 				}
 			}
 		})
@@ -280,7 +282,7 @@ func (a *App) renderAdvancedSettingsCard(c *mdui.Context, snap model.Snapshot, p
 			}
 
 			curNorm := snap.Config.Settings.Normalize()
-			changed := !valid || parsed != curNorm
+			changed := !valid || parsed != curNorm || a.advFormErr != ""
 			mdui.Row(c).FillWidth().Padding(12, 18).
 				BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
 				Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {

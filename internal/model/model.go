@@ -366,10 +366,26 @@ func ValidateRule(r RuleConfig) error {
 	if r.LocalPort < 1 || r.LocalPort > 65535 {
 		return fmt.Errorf("invalid local port: %d", r.LocalPort)
 	}
-	if _, _, err := net.SplitHostPort(r.RemoteAddr); err != nil {
+	host, portStr, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
 		return fmt.Errorf("invalid remote addr %q: %w", r.RemoteAddr, err)
 	}
-	if !r.NormalizedProto().Valid() {
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("invalid remote addr %q: empty host", r.RemoteAddr)
+	}
+	if portStr == "" {
+		return fmt.Errorf("invalid remote addr %q: empty port", r.RemoteAddr)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return fmt.Errorf("invalid remote addr %q: invalid port %q", r.RemoteAddr, portStr)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid remote addr %q: invalid port %q", r.RemoteAddr, portStr)
+	}
+	if r.Proto != "" && !r.Proto.Valid() {
 		return fmt.Errorf("unsupported protocol: %q", r.Proto)
 	}
 	return nil
