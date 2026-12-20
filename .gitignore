@@ -9,3 +9,8 @@ assets/
 # Runtime data / local credentials
 .hushgate/
 .hushgate-server/
+noise.key
+.master.key
+config.hg
+config.hg.bak.*
+*.tmp-*

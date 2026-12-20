@@ -102,9 +102,19 @@ func main() {
 	case "build-server":
 		err = buildBinaries([][2]string{{*targetOS, *targetArch}}, "./cmd/server", *srvBinName, *distDir, opts, false)
 	case "build-cross-ui":
-		err = buildBinaries(parsePlatforms(*platforms), "./cmd/ui", *uiBinName, *distDir, opts, true)
+		targets, parseErr := parsePlatforms(*platforms)
+		if parseErr != nil {
+			err = parseErr
+		} else {
+			err = buildBinaries(targets, "./cmd/ui", *uiBinName, *distDir, opts, true)
+		}
 	case "build-cross-server":
-		err = buildBinaries(parsePlatforms(*platforms), "./cmd/server", *srvBinName, *distDir, opts, false)
+		targets, parseErr := parsePlatforms(*platforms)
+		if parseErr != nil {
+			err = parseErr
+		} else {
+			err = buildBinaries(targets, "./cmd/server", *srvBinName, *distDir, opts, false)
+		}
 	case "checksum":
 		err = generateChecksums(*distDir)
 	case "clean":
@@ -120,15 +130,19 @@ func main() {
 	}
 }
 
-func parsePlatforms(raw string) [][2]string {
+func parsePlatforms(raw string) ([][2]string, error) {
 	var out [][2]string
 	for _, tok := range strings.Fields(strings.ReplaceAll(raw, ",", " ")) {
 		parts := strings.Split(tok, "/")
-		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-			out = append(out, [2]string{parts[0], parts[1]})
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf("invalid platform %q (expected <os>/<arch>)", tok)
 		}
+		out = append(out, [2]string{parts[0], parts[1]})
 	}
-	return out
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no target platforms specified")
+	}
+	return out, nil
 }
 
 func goBuild(goos, goarch, pkg, outPath string, opts buildOpts, isUI bool) error {
@@ -591,7 +605,11 @@ func createWritableDMG(volumeName, srcDir, outRW string) error {
 			return nil
 		}
 		errs = append(errs, fmt.Errorf("hdiutil create (%s): %w", fsType, err))
-		if isHdiutilBusy(err) {
+		last := err
+		if u := errors.Unwrap(err); u != nil {
+			last = u
+		}
+		if isHdiutilBusy(last) {
 			break
 		}
 	}
@@ -673,14 +691,16 @@ func runTool(name string, args ...string) error {
 	return nil
 }
 
-// zipAppBundle archives a .app directory into outZip in pure Go, preserving Unix file modes.
+// zipAppBundle archives a .app directory into outZip in pure Go with explicit POSIX file modes.
 func zipAppBundle(appPath, outZip string) error {
+	appPath = filepath.Clean(appPath)
 	f, err := os.Create(outZip)
 	if err != nil {
 		return err
 	}
 	zw := zip.NewWriter(f)
 	baseDir := filepath.Dir(appPath)
+	macOSPrefix := filepath.Base(appPath) + "/Contents/MacOS/"
 
 	walkErr := filepath.Walk(appPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -700,6 +720,7 @@ func zipAppBundle(appPath, outZip string) error {
 				return err
 			}
 			hdr.Name = rel
+			hdr.SetMode(os.ModeDir | 0o755)
 			_, err = zw.CreateHeader(hdr)
 			return err
 		}
@@ -710,7 +731,11 @@ func zipAppBundle(appPath, outZip string) error {
 		}
 		hdr.Name = rel
 		hdr.Method = zip.Deflate
-		hdr.SetMode(info.Mode())
+		if strings.HasPrefix(rel, macOSPrefix) {
+			hdr.SetMode(0o755)
+		} else {
+			hdr.SetMode(0o644)
+		}
 
 		w, err := zw.CreateHeader(hdr)
 		if err != nil {
@@ -1386,7 +1411,13 @@ func generateChecksums(distDir string) error {
 			continue
 		}
 		name := e.Name()
-		if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".sha256sum") || strings.HasSuffix(name, ".sha256") || name == "SHA256SUMS" {
+		if strings.HasPrefix(name, ".") ||
+			strings.HasSuffix(name, ".sha256sum") ||
+			strings.HasSuffix(name, ".sha256") ||
+			strings.HasSuffix(name, "~") ||
+			strings.HasSuffix(name, ".tmp") ||
+			strings.HasSuffix(name, ".bak") ||
+			name == "SHA256SUMS" {
 			continue
 		}
 		files = append(files, name)
@@ -1439,16 +1470,53 @@ func cleanArtifacts(distDir string) error {
 }
 
 func cleanDirs(dirs ...string) error {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	cwdAbs, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
+	}
 	for _, d := range dirs {
 		d = strings.TrimSpace(d)
-		if d == "" || d == "." || d == "/" {
-			continue
+		if d == "" {
+			return fmt.Errorf("refusing to clean empty directory path")
 		}
-		if err := os.RemoveAll(d); err != nil {
+		cleaned := filepath.Clean(d)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("refusing to clean unsafe directory %q", d)
+		}
+		abs, err := filepath.Abs(cleaned)
+		if err != nil {
+			return err
+		}
+		if filepath.Dir(abs) == abs || samePath(abs, cwdAbs) || isAncestorPath(abs, cwdAbs) {
+			return fmt.Errorf("refusing to clean unsafe directory %q", d)
+		}
+		if err := os.RemoveAll(abs); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func isAncestorPath(parent, child string) bool {
+	prefix := parent
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	if runtime.GOOS == "windows" {
+		return len(child) > len(prefix) && strings.EqualFold(child[:len(prefix)], prefix)
+	}
+	return strings.HasPrefix(child, prefix)
 }
 
 func runTest1TB(goflags string) error {

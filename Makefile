@@ -198,34 +198,38 @@ clean:
 tidy:
 	go mod tidy
 
+EMPTY :=
+
 .PHONY: info
 info:
-	@echo Version:           $(RELEASE_VERSION)
-	@echo Binary Version:    $(BINARY_VERSION)
-	@echo Git Tag:           $(GIT_TAG)
-	@echo Git Commit:        $(GIT_COMMIT)
-	@echo Git Short SHA:     $(GIT_SHA)
-	@echo App Name:          $(APP_NAME)
-	@echo Bundle ID:         $(APP_IDENTIFIER)
-	@echo Apple Sign ID:     $(APPLE_SIGN_IDENTITY)
-	@echo Deb Maintainer:    $(DEB_MAINTAINER)
-	@echo Target Platform:   $(TARGET_OS)/$(TARGET_ARCH)
-	@echo Cross Platforms:   $(PLATFORMS)
-	@echo Output Dir:        $(DISTDIR)
-	@echo LDFLAGS:           $(LDFLAGS)
+	$(info Version:           $(RELEASE_VERSION))
+	$(info Binary Version:    $(BINARY_VERSION))
+	$(info Git Tag:           $(GIT_TAG))
+	$(info Git Commit:        $(GIT_COMMIT))
+	$(info Git Short SHA:     $(GIT_SHA))
+	$(info App Name:          $(APP_NAME))
+	$(info Bundle ID:         $(APP_IDENTIFIER))
+	$(info Apple Sign ID:     $(APPLE_SIGN_IDENTITY))
+	$(info Deb Maintainer:    $(DEB_MAINTAINER))
+	$(info Target Platform:   $(TARGET_OS)/$(TARGET_ARCH))
+	$(info Cross Platforms:   $(PLATFORMS))
+	$(info Output Dir:        $(DISTDIR))
+	$(info LDFLAGS:           $(LDFLAGS))
+	@cd .
 
 .PHONY: help
 help:
-	@echo HushGate Makefile targets:
-	@echo   make build              Build host UI (.dmg on macOS, .deb on Linux) and server into ./dist
-	@echo   make icons              Generate assets icons and Windows .syso resources
-	@echo   make build-cross        Cross-build all PLATFORMS artifacts into ./dist (macOS .dmg, Linux .deb)
-	@echo   make build-windows      Cross-build Windows UI and server binaries into ./dist
-	@echo   make build-darwin       Cross-build macOS UI (.dmg) and server binaries into ./dist
-	@echo   make build-linux        Cross-build Linux UI (.deb) and server binaries into ./dist
-	@echo   make checksum           Generate per-artifact .sha256sum files in ./dist
-	@echo   make release            Clean, cross-build all artifacts, and generate .sha256sum in ./dist
-	@echo   make test               Run go vet and unit/integration tests with build ldflags
-	@echo   make test-1tb           Run full 1 TiB TLS 1.3 forwarding stress test
-	@echo   make info               Print resolved version, commit, platforms, and LDFLAGS
-	@echo   make clean              Remove ./dist, generated assets, and Windows .syso files
+	$(info HushGate Makefile targets:)
+	$(info $(EMPTY)  make build              Build host UI (.dmg on macOS, .deb on Linux) and server into ./dist)
+	$(info $(EMPTY)  make icons              Generate assets icons and Windows .syso resources)
+	$(info $(EMPTY)  make build-cross        Cross-build all PLATFORMS artifacts into ./dist (macOS .dmg, Linux .deb))
+	$(info $(EMPTY)  make build-windows      Cross-build Windows UI and server binaries into ./dist)
+	$(info $(EMPTY)  make build-darwin       Cross-build macOS UI (.dmg) and server binaries into ./dist)
+	$(info $(EMPTY)  make build-linux        Cross-build Linux UI (.deb) and server binaries into ./dist)
+	$(info $(EMPTY)  make checksum           Generate per-artifact .sha256sum files in ./dist)
+	$(info $(EMPTY)  make release            Clean, cross-build all artifacts, and generate .sha256sum in ./dist)
+	$(info $(EMPTY)  make test               Run go vet and unit/integration tests with build ldflags)
+	$(info $(EMPTY)  make test-1tb           Run full 1 TiB TLS 1.3 forwarding stress test)
+	$(info $(EMPTY)  make info               Print resolved version, commit, platforms, and LDFLAGS)
+	$(info $(EMPTY)  make clean              Remove ./dist, generated assets, and Windows .syso files)
+	@cd .
