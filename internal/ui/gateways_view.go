@@ -211,127 +211,130 @@ func (a *App) renderGatewayModal(c *mdui.Context, snap model.Snapshot, pal palet
 	}
 
 	animatedModal(c, "gateway", &a.gwModalOpen, func() {
-		mdui.Column(c).Width(496).Gap(10).Children(func() {
+		_, winH := c.Size()
+		bodyMaxH := max(winH-140, 180)
+		mdui.Column(c).Width(496).Gap(8).Children(func() {
 			title := a.tr("modal.gw_new")
 			if a.gwEditID != "" {
 				title = a.tr("modal.gw_edit")
 			}
-			mdui.Text(c, title).FontSize(15).Bold().TextColor(th.Text)
+			mdui.Text(c, title).FontSize(15).Bold().TextColor(th.Text).Shrink(0)
 
-			// Inline Server Command helper right inside Add Gateway modal
-			if a.gwEditID == "" {
-				copied := time.Now().Before(a.gwCmdCopiedUntil)
-				mdui.Row(c).FillWidth().Padding(8, 11).Radius(9).Background(pal.pillBg).Border(1, pal.pillBorder).
-					Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
-					mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						mdui.Text(c, a.tr("modal.server_cmd")).FontSize(11).Bold().TextColor(th.TextMuted)
-						mdui.Text(c, serverDeployCmd).FontSize(11.5).TextColor(th.Text).Selectable()
-					})
-					copyBg := pal.cardBg
-					copyBorder := pal.pillBorder
-					copyFg := th.Accent
-					copyLabel := a.tr("modal.copy")
-					if copied {
-						copyBg = th.Success.Alpha(0.12)
-						copyBorder = th.Success.Alpha(0.45)
-						copyFg = th.Success
-						copyLabel = "✓ " + a.tr("groups.copied")
-					}
-					copyBtn := mdui.Row(c).Key("copy-srv-cmd").Shrink(0).Padding(4, 10).Radius(7).Gap(4).AlignItems(mdui.Center).
-						Background(copyBg).Border(1, copyBorder).Cursor(mdui.CursorPointer)
-					if !copied && copyBtn.Hovered() {
-						copyBtn.Border(1, th.Accent.Alpha(0.45))
-					}
-					copyBtn.Children(func() {
-						if !copied {
-							mdui.Icon(c, a.icons.ActCopy).FontSize(11).TextColor(copyFg)
-						}
-						mdui.Text(c, copyLabel).FontSize(11.5).Bold().TextColor(copyFg).NoWrap()
-					})
-					if copyBtn.Clicked() {
-						a.gwCmdCopiedUntil = time.Now().Add(2 * time.Second)
-						a.copyToClipboard(serverDeployCmd, a.tr("modal.server_cmd"))
-					}
-				})
-			}
-
-			// Side-by-side Name + Server Address keeps the modal compact and never clips vertically
-			mdui.Row(c).FillWidth().Gap(10).AlignItems(mdui.Start).Children(func() {
-				mdui.Field(c, a.tr("modal.gw_name"), func() {
-					inp := mdui.TextInput(c, &a.gwFormName).FillWidth().OnSubmit(submit)
-					if inp.Changed() {
-						a.gwFormNameDirty = true
-						a.gwFormErr = ""
-					}
-				}).Width(156).Error(nameErr)
-
-				addrField := mdui.Field(c, a.tr("modal.gw_addr"), func() {
-					inp := mdui.TextInput(c, &a.gwFormAddr).FillWidth().Placeholder("127.0.0.1:8443 / tunnel.example.com").OnSubmit(submit)
-					if inp.Changed() {
-						a.onGatewayAddrChanged()
-						parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
-					}
-				})
-				addrField.Grow(1).MinWidth(0).Error(showAddrErr())
-			})
-
-			codeField := mdui.Field(c, a.tr("modal.gw_uri"), func() {
-				area := mdui.TextArea(c, &a.gwFormCode).FillWidth().Height(66).Placeholder("hg_...")
-				if area.Changed() {
-					a.onGatewayCodeChanged()
-					parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
-				}
-			})
-			codeField.FillWidth().Error(showCodeErr())
-
-			// Outer TLS settings card (with nested Skip Verify option when TLS is enabled)
-			mdui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(pal.pillBg).Border(1, pal.pillBorder).Gap(8).Children(func() {
-				mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
-					mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						mdui.Text(c, a.tr("modal.gw_tls")).FontSize(12.5).Bold().TextColor(th.Text)
-						mdui.Text(c, a.tr("modal.gw_tls_hint")).FontSize(11).TextColor(th.TextMuted)
-					})
-					if mdui.Switch(c, &a.gwFormTLS).Changed() {
-						a.gwFormTLSDirty = true
-						a.gwFormErr = ""
-						if !a.gwFormTLS {
-							a.gwFormTLSInsecure = false
-						}
-						parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
-					}
-				})
-
-				if a.gwFormTLS {
-					mdui.Row(c).FillWidth().PaddingTop(8).BorderWidth(1, 0, 0, 0).BorderColor(pal.cardBorder).
-						Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
-						mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							mdui.Text(c, a.tr("modal.gw_tls_insecure")).FontSize(12.5).Bold().TextColor(th.Text)
-							mdui.Text(c, a.tr("modal.gw_tls_insecure_hint")).FontSize(11).TextColor(th.TextMuted)
+			mdui.Scroll(c).Key("gw-modal-scroll").FillWidth().MaxHeight(bodyMaxH).Children(func() {
+				mdui.Column(c).FillWidth().Padding(2, 3).Gap(8).Children(func() {
+					// Inline Server Command helper right inside Add Gateway modal
+					if a.gwEditID == "" {
+						copied := time.Now().Before(a.gwCmdCopiedUntil)
+						mdui.Row(c).FillWidth().Padding(7, 11).Radius(9).Background(pal.pillBg).Border(1, pal.pillBorder).
+							Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
+							mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								mdui.Text(c, a.tr("modal.server_cmd")).FontSize(11).Bold().TextColor(th.TextMuted)
+								mdui.Text(c, serverDeployCmd).FontSize(11.5).TextColor(th.Text).Selectable()
+							})
+							copyBg := pal.cardBg
+							copyBorder := pal.pillBorder
+							copyFg := th.Accent
+							copyLabel := a.tr("modal.copy")
+							if copied {
+								copyBg = th.Success.Alpha(0.12)
+								copyBorder = th.Success.Alpha(0.45)
+								copyFg = th.Success
+								copyLabel = "✓ " + a.tr("groups.copied")
+							}
+							copyBtn := mdui.Row(c).Key("copy-srv-cmd").Shrink(0).Padding(4, 10).Radius(7).Gap(4).AlignItems(mdui.Center).
+								Background(copyBg).Border(1, copyBorder).Cursor(mdui.CursorPointer)
+							if !copied && copyBtn.Hovered() {
+								copyBtn.Border(1, th.Accent.Alpha(0.45))
+							}
+							copyBtn.Children(func() {
+								if !copied {
+									mdui.Icon(c, a.icons.ActCopy).FontSize(11).TextColor(copyFg)
+								}
+								mdui.Text(c, copyLabel).FontSize(11.5).Bold().TextColor(copyFg).NoWrap()
+							})
+							if copyBtn.Clicked() {
+								a.gwCmdCopiedUntil = time.Now().Add(2 * time.Second)
+								a.copyToClipboard(serverDeployCmd, a.tr("modal.server_cmd"))
+							}
 						})
-						if mdui.Switch(c, &a.gwFormTLSInsecure).Changed() {
+					}
+
+					mdui.Field(c, a.tr("modal.gw_name"), func() {
+						inp := mdui.TextInput(c, &a.gwFormName).FillWidth().OnSubmit(submit)
+						if inp.Changed() {
+							a.gwFormNameDirty = true
 							a.gwFormErr = ""
 						}
+					}).FillWidth().Error(nameErr)
+
+					addrField := mdui.Field(c, a.tr("modal.gw_addr"), func() {
+						inp := mdui.TextInput(c, &a.gwFormAddr).FillWidth().Placeholder("127.0.0.1:8443 / tunnel.example.com").OnSubmit(submit)
+						if inp.Changed() {
+							a.onGatewayAddrChanged()
+							parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
+						}
 					})
-				}
+					addrField.FillWidth().Error(showAddrErr())
+
+					codeField := mdui.Field(c, a.tr("modal.gw_uri"), func() {
+						area := mdui.TextArea(c, &a.gwFormCode).FillWidth().Height(58).Placeholder("hg_...")
+						if area.Changed() {
+							a.onGatewayCodeChanged()
+							parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
+						}
+					})
+					codeField.FillWidth().Error(showCodeErr())
+
+					// Outer TLS settings card (with nested Skip Verify option when TLS is enabled)
+					mdui.Column(c).FillWidth().Padding(7, 11).Radius(9).Background(pal.pillBg).Border(1, pal.pillBorder).Gap(7).Children(func() {
+						mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+							mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								mdui.Text(c, a.tr("modal.gw_tls")).FontSize(12.5).Bold().TextColor(th.Text)
+								mdui.Text(c, a.tr("modal.gw_tls_hint")).FontSize(11).TextColor(th.TextMuted)
+							})
+							if mdui.Switch(c, &a.gwFormTLS).Changed() {
+								a.gwFormTLSDirty = true
+								a.gwFormErr = ""
+								if !a.gwFormTLS {
+									a.gwFormTLSInsecure = false
+								}
+								parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)
+							}
+						})
+
+						if a.gwFormTLS {
+							mdui.Row(c).FillWidth().PaddingTop(7).BorderWidth(1, 0, 0, 0).BorderColor(pal.cardBorder).
+								Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+								mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+									mdui.Text(c, a.tr("modal.gw_tls_insecure")).FontSize(12.5).Bold().TextColor(th.Text)
+									mdui.Text(c, a.tr("modal.gw_tls_insecure_hint")).FontSize(11).TextColor(th.TextMuted)
+								})
+								if mdui.Switch(c, &a.gwFormTLSInsecure).Changed() {
+									a.gwFormErr = ""
+								}
+							})
+						}
+					})
+
+					if rawAddrErr == "" && rawCodeErr == "" && parsedEP != "" {
+						dialURL := (model.GatewayConfig{
+							Endpoint: parsedEP,
+							Path:     parsedPath,
+							TLS:      a.gwFormTLS,
+						}).WSURL()
+						mdui.Row(c).FillWidth().Padding(6, 10).Radius(8).Background(th.Success.Alpha(0.10)).Gap(6).AlignItems(mdui.Center).Children(func() {
+							mdui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(th.Success)
+							mdui.Text(c, fmt.Sprintf("%s: %s", a.tr("modal.gw_parsed_ok"), dialURL)).FontSize(12).TextColor(th.Success).Grow(1).MinWidth(0)
+						})
+					}
+
+					if a.gwFormErr != "" {
+						mdui.Text(c, a.gwFormErr).FontSize(12).TextColor(th.Danger)
+					}
+				})
 			})
 
-			if rawAddrErr == "" && rawCodeErr == "" && parsedEP != "" {
-				dialURL := (model.GatewayConfig{
-					Endpoint: parsedEP,
-					Path:     parsedPath,
-					TLS:      a.gwFormTLS,
-				}).WSURL()
-				mdui.Row(c).FillWidth().Padding(6, 10).Radius(8).Background(th.Success.Alpha(0.10)).Gap(6).AlignItems(mdui.Center).Children(func() {
-					mdui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(th.Success)
-					mdui.Text(c, fmt.Sprintf("%s: %s", a.tr("modal.gw_parsed_ok"), dialURL)).FontSize(12).TextColor(th.Success).Grow(1).MinWidth(0)
-				})
-			}
-
-			if a.gwFormErr != "" {
-				mdui.Text(c, a.gwFormErr).FontSize(12).TextColor(th.Danger)
-			}
-
-			mdui.Row(c).FillWidth().Justify(mdui.End).Gap(8).PaddingTop(2).Children(func() {
+			mdui.Row(c).FillWidth().Shrink(0).Justify(mdui.End).Gap(8).PaddingTop(2).Children(func() {
 				if mdui.Button(c, a.tr("modal.cancel")).Clicked() {
 					a.gwModalOpen = false
 				}
