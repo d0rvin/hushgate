@@ -70,7 +70,7 @@ icons:
 #  build (current OS/arch into ./dist)
 
 .PHONY: build
-build: icons build-ui build-server
+build: build-ui build-server
 
 .PHONY: build-ui
 build-ui: icons
@@ -91,7 +91,7 @@ build-ui: icons
 		-tags "$(TAGS)" -goflags "$(GOFLAGS)" -cgo "$(CGO_ENABLED)"
 
 .PHONY: build-server
-build-server: icons
+build-server:
 	@echo --- Building relay server for $(TARGET_OS)/$(TARGET_ARCH) ---
 	go run ./scripts/package.go -mode=build-server \
 		-os "$(TARGET_OS)" -arch "$(TARGET_ARCH)" \
@@ -111,7 +111,7 @@ install: build-server
 #  cross-compilation & release (artifacts in ./dist: macOS .dmg, Linux .deb, Windows .exe; release adds 1-to-1 .sha256sum)
 
 .PHONY: build-cross
-build-cross: icons build-cross-ui build-cross-server
+build-cross: build-cross-ui build-cross-server
 
 .PHONY: build-cross-ui
 build-cross-ui: icons
@@ -132,7 +132,7 @@ build-cross-ui: icons
 		-tags "$(TAGS)" -goflags "$(GOFLAGS)" -cgo "$(CGO_ENABLED)"
 
 .PHONY: build-cross-server
-build-cross-server: icons
+build-cross-server:
 	@echo --- Cross-building relay server for: $(PLATFORMS) ---
 	go run ./scripts/package.go -mode=build-cross-server \
 		-platforms "$(PLATFORMS)" \

@@ -1424,7 +1424,6 @@ func cleanArtifacts(distDir string) error {
 	}
 	for _, pattern := range []string{
 		filepath.Join("cmd", "ui", "*.syso"),
-		filepath.Join("cmd", "server", "*.syso"),
 	} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {

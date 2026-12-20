@@ -38,19 +38,16 @@ type winResMeta struct {
 	OriginalFilename string
 	Version          string
 	Commit           string
-	DPIAware         bool
 }
 
 func main() {
 	verFlag := flag.String("version", "v1.0.0", "Build version embedded into Windows PE version resources")
 	commitFlag := flag.String("commit", "", "Git commit SHA embedded into Windows PE version resources")
-	serverSyso := flag.Bool("server-syso", true, "Also generate Windows .syso resources for cmd/server")
 	flag.Parse()
 
 	root := findRepoRoot()
 	assetsDir := filepath.Join(root, "assets")
 	uiDir := filepath.Join(root, "cmd", "ui")
-	serverDir := filepath.Join(root, "cmd", "server")
 
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		panic(err)
@@ -90,7 +87,6 @@ func main() {
 		OriginalFilename: "HushGate.exe",
 		Version:          *verFlag,
 		Commit:           *commitFlag,
-		DPIAware:         true,
 	}
 	for _, t := range sysoTargets {
 		syso, err := buildWindowsSYSO(ico, uiMeta, t.machine, t.relocType)
@@ -102,30 +98,6 @@ func main() {
 			panic(err)
 		}
 		fmt.Printf("Generated %s (%d bytes)\n", filepath.Join("cmd", "ui", t.name), len(syso))
-	}
-
-	if *serverSyso {
-		srvMeta := winResMeta{
-			AppName:          "HushGate Server",
-			Identifier:       "io.github.d0rvin.hushgate.server",
-			Description:      "HushGate v2 Noise Relay Server",
-			InternalName:     "hushgate-server",
-			OriginalFilename: "hushgate-server.exe",
-			Version:          *verFlag,
-			Commit:           *commitFlag,
-			DPIAware:         false,
-		}
-		for _, t := range sysoTargets {
-			syso, err := buildWindowsSYSO(nil, srvMeta, t.machine, t.relocType)
-			if err != nil {
-				panic(err)
-			}
-			outPath := filepath.Join(serverDir, t.name)
-			if err := os.WriteFile(outPath, syso, 0o644); err != nil {
-				panic(err)
-			}
-			fmt.Printf("Generated %s (%d bytes)\n", filepath.Join("cmd", "server", t.name), len(syso))
-		}
 	}
 
 	fmt.Printf("Generated assets/hushgate.{svg,png,ico,icns} (%dB png, %dB ico, %dB icns)\n",
@@ -341,38 +313,28 @@ func parseWinVersion(v string) [4]uint16 {
 
 func buildManifest(meta winResMeta) string {
 	v := parseWinVersion(meta.Version)
-	var b strings.Builder
-	fmt.Fprintf(&b, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="%s" version="%d.%d.%d.%d" processorArchitecture="*"/>
-`, meta.Identifier, v[0], v[1], v[2], v[3])
-	if meta.DPIAware {
-		b.WriteString(`  <dependency>
+  <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
     </dependentAssembly>
   </dependency>
-`)
-	}
-	b.WriteString(`  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-`)
-	if meta.DPIAware {
-		b.WriteString(`      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-`)
-	}
-	b.WriteString(`      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
     </windowsSettings>
   </application>
 </assembly>
-`)
-	return b.String()
+`, meta.Identifier, v[0], v[1], v[2], v[3])
 }
 
 func buildVersionInfo(meta winResMeta) []byte {
