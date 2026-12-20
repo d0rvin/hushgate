@@ -50,7 +50,8 @@ const (
 	// DefaultMaxClockSkew is the maximum permitted client/server UTC clock difference.
 	DefaultMaxClockSkew = 300 * time.Second
 	// DefaultReplayTTL is the default retention window for seen client ephemeral keys.
-	DefaultReplayTTL = 600 * time.Second
+	// Exceeds 2*DefaultMaxClockSkew + 1s to cover the full closed integer-second skew window.
+	DefaultReplayTTL = 2*DefaultMaxClockSkew + 5*time.Second
 	// DefaultReplayMaxEntries is the default maximum number of entries in ReplayCache.
 	DefaultReplayMaxEntries = 10000
 )
@@ -329,7 +330,7 @@ func (c *ReplayCache) CheckAndAdd(key []byte, now time.Time) bool {
 		return true
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now().UTC().Round(0)
 	}
 
 	k := string(key)
@@ -694,8 +695,9 @@ func ServerHandshake(raw net.Conn, serverPrivKey *ecdh.PrivateKey, token string,
 	}
 
 	// Step 5: Verify UTC timestamp within ±MaxClockSkew.
+	// Strip monotonic reading so wall-clock skew checks and ReplayCache TTL stay consistent across NTP steps.
 	clientSec := int64(binary.BigEndian.Uint64(pt1[0:timestampSize]))
-	serverNow := opts.now().UTC()
+	serverNow := opts.now().UTC().Round(0)
 	serverSec := serverNow.Unix()
 	maxSkewSec := int64(opts.maxClockSkew() / time.Second)
 

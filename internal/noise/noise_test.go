@@ -981,6 +981,112 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 		}
 	})
 
+	// 7b. Replay rejection across the full +maxSkewSec .. 2*maxSkewSec+999ms boundary
+	//     and verification that ServerHandshake strips monotonic clock readings.
+	t.Run("ReplayUpperSkewBoundaryAndWallClock", func(t *testing.T) {
+		if DefaultReplayTTL != 2*DefaultMaxClockSkew+5*time.Second {
+			t.Fatalf("DefaultReplayTTL = %v, want %v", DefaultReplayTTL, 2*DefaultMaxClockSkew+5*time.Second)
+		}
+
+		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		rc := NewReplayCache(DefaultReplayTTL, DefaultReplayMaxEntries)
+
+		// Capture valid Msg 1 from a client whose clock is +DefaultMaxClockSkew ahead.
+		rawC, rawS := net.Pipe()
+		spyC := &spyConn{Conn: rawC}
+		var (
+			cConn, sConn net.Conn
+			cErr, sErr   error
+			wg           sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			cConn, cErr = ClientHandshake(spyC, serverID.PublicKey, serverID.Token, HandshakeOptions{
+				Now: func() time.Time { return base.Add(DefaultMaxClockSkew) },
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			sConn, sErr = ServerHandshake(rawS, serverID.PrivateKey, serverID.Token, HandshakeOptions{
+				Now:         func() time.Time { return base },
+				ReplayCache: rc,
+			})
+		}()
+		wg.Wait()
+		if cErr != nil || sErr != nil {
+			t.Fatalf("initial +maxSkewSec handshake failed: c=%v s=%v", cErr, sErr)
+		}
+		_ = cConn.Close()
+		_ = sConn.Close()
+
+		capturedMsg1 := spyC.recordedWrites()[0]
+		if len(capturedMsg1) != 2+msg1BodySize {
+			t.Fatalf("unexpected captured Msg 1 len: %d", len(capturedMsg1))
+		}
+
+		replayAt := func(t *testing.T, at time.Time, wantErr error) {
+			t.Helper()
+			replayC, replayS := net.Pipe()
+			errCh := make(chan error, 1)
+			go func() {
+				s, err := ServerHandshake(replayS, serverID.PrivateKey, serverID.Token, HandshakeOptions{
+					Timeout:     2 * time.Second,
+					Now:         func() time.Time { return at },
+					ReplayCache: rc,
+				})
+				if s != nil {
+					_ = s.Close()
+				}
+				errCh <- err
+			}()
+			if _, err := replayC.Write(capturedMsg1); err != nil {
+				t.Fatalf("write replayed msg1 at %v: %v", at, err)
+			}
+			err := <-errCh
+			_ = replayC.Close()
+			if !errors.Is(err, wantErr) || !errors.Is(err, ErrHandshakeFailed) {
+				t.Fatalf("at %v (offset %v): got %v, want %v + ErrHandshakeFailed", at, at.Sub(base), err, wantErr)
+			}
+		}
+
+		// Every point across +maxSkewSec .. 2*maxSkewSec+999ms passes skew check and MUST hit ErrReplay.
+		for _, offset := range []time.Duration{
+			DefaultMaxClockSkew,
+			2 * DefaultMaxClockSkew,
+			2*DefaultMaxClockSkew + 500*time.Millisecond,
+			2*DefaultMaxClockSkew + 999*time.Millisecond,
+		} {
+			replayAt(t, base.Add(offset), ErrReplay)
+		}
+
+		// At 2*maxSkewSec+1s, absDelta == 301s -> rejected by ErrClockSkew.
+		replayAt(t, base.Add(2*DefaultMaxClockSkew+time.Second), ErrClockSkew)
+
+		// Verify ServerHandshake strips Go's monotonic clock reading before storing in ReplayCache.
+		rcMono := NewReplayCache(DefaultReplayTTL, DefaultReplayMaxEntries)
+		cMono, sMono := handshakePair(t, serverID,
+			HandshakeOptions{},
+			HandshakeOptions{ReplayCache: rcMono},
+		)
+		_ = cMono.Close()
+		_ = sMono.Close()
+
+		rcMono.mu.Lock()
+		front := rcMono.order.Front()
+		var expiresAt time.Time
+		if front != nil {
+			expiresAt = front.Value.(replayEntry).expiresAt
+		}
+		rcMono.mu.Unlock()
+		if front == nil {
+			t.Fatal("expected ReplayCache entry after handshake")
+		}
+		if strings.Contains(expiresAt.String(), "m=") {
+			t.Fatalf("expected ReplayCache expiresAt to strip monotonic clock reading, got %q", expiresAt.String())
+		}
+	})
+
 	// 8. Handshake timeout against silent peer.
 	t.Run("Timeout", func(t *testing.T) {
 		c1, c2 := net.Pipe()

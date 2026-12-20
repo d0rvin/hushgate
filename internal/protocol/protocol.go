@@ -70,7 +70,7 @@ func FormatPairingCode(info PairingInfo) string {
 	wsPath := normalizePath(info.Path)
 	if wsPath == "/ws" {
 		wsPath = ""
-	} else if err := validateWSPath(wsPath); err != nil {
+	} else if err := ValidateWSPath(wsPath); err != nil {
 		return ""
 	}
 
@@ -147,7 +147,7 @@ func ParsePairingCode(raw string) (PairingInfo, error) {
 	wsPath := "/ws"
 	if pathLen > 0 {
 		wsPath = string(buf[off : off+pathLen])
-		if err := validateWSPath(wsPath); err != nil {
+		if err := ValidateWSPath(wsPath); err != nil {
 			return PairingInfo{}, fmt.Errorf("invalid path in pairing code: %w", err)
 		}
 	}
@@ -185,7 +185,7 @@ func ParseGatewayAddress(raw string) (endpoint, pathOverride string, err error) 
 	if slashIdx := strings.IndexByte(s, '/'); slashIdx >= 0 {
 		auth = s[:slashIdx]
 		pathOverride = s[slashIdx:]
-		if err := validateWSPath(pathOverride); err != nil {
+		if err := ValidateWSPath(pathOverride); err != nil {
 			return "", "", fmt.Errorf("invalid path %q: %w", pathOverride, err)
 		}
 	}
@@ -231,7 +231,9 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-func validateWSPath(p string) error {
+// ValidateWSPath validates a WebSocket endpoint path. A valid path must start with '/',
+// be at most 512 bytes long, and contain no ASCII whitespace, control characters, '?', '#', or '\\'.
+func ValidateWSPath(p string) error {
 	if p == "" || !strings.HasPrefix(p, "/") {
 		return errors.New("path must start with /")
 	}
@@ -454,8 +456,8 @@ func isValidHost(host string) bool {
 // WriteRequest writes a compact binary stream control header:
 // [1B Version][1B Cmd][2B TargetAddrLen BE][TargetAddr bytes].
 func WriteRequest(w io.Writer, cmd byte, targetAddr string) error {
-	if len(targetAddr) > MaxTargetAddrLen {
-		return fmt.Errorf("target address too long: %d", len(targetAddr))
+	if len(targetAddr) == 0 || len(targetAddr) > MaxTargetAddrLen {
+		return fmt.Errorf("invalid target address length: %d", len(targetAddr))
 	}
 	buf := make([]byte, 4+len(targetAddr))
 	buf[0] = Version
@@ -481,6 +483,9 @@ func ReadRequest(r io.Reader) (cmd byte, targetAddr string, err error) {
 	}
 	addrBuf := make([]byte, addrLen)
 	if _, err := io.ReadFull(r, addrBuf); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return 0, "", err
 	}
 	return hdr[1], string(addrBuf), nil
@@ -515,6 +520,9 @@ func ReadResponse(r io.Reader) (status byte, extra []byte, err error) {
 	}
 	extra = make([]byte, extraLen)
 	if _, err := io.ReadFull(r, extra); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return 0, nil, err
 	}
 	return hdr[0], extra, nil
@@ -554,6 +562,9 @@ func ReadUDPFrame(r io.Reader, dst []byte) (peerID uint32, n int, err error) {
 	}
 	if n > 0 {
 		if _, err := io.ReadFull(r, dst[:n]); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, 0, err
 		}
 	}

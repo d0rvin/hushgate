@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -425,5 +427,108 @@ func TestStreamControlAndUDPFraming(t *testing.T) {
 	oversize := make([]byte, protocol.MaxUDPDatagramSize+1)
 	if err := protocol.WriteUDPFrame(&buf, nil, 1, oversize); err == nil {
 		t.Fatalf("expected oversize UDP datagram to fail")
+	}
+
+	// WriteRequest must reject empty and oversized targetAddr without writing bytes.
+	buf.Reset()
+	if err := protocol.WriteRequest(&buf, protocol.CmdTCPDial, ""); err == nil {
+		t.Fatalf("expected WriteRequest with empty targetAddr to fail")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected empty targetAddr WriteRequest to write 0 bytes, wrote %d", buf.Len())
+	}
+	if err := protocol.WriteRequest(&buf, protocol.CmdTCPDial, strings.Repeat("a", protocol.MaxTargetAddrLen+1)); err == nil {
+		t.Fatalf("expected WriteRequest with oversized targetAddr to fail")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected oversized targetAddr WriteRequest to write 0 bytes, wrote %d", buf.Len())
+	}
+	maxTarget := strings.Repeat("a", protocol.MaxTargetAddrLen)
+	if err := protocol.WriteRequest(&buf, protocol.CmdTCPDial, maxTarget); err != nil {
+		t.Fatalf("WriteRequest(maxTarget): %v", err)
+	}
+	cmd, addr, err = protocol.ReadRequest(&buf)
+	if err != nil || cmd != protocol.CmdTCPDial || addr != maxTarget {
+		t.Fatalf("ReadRequest(maxTarget) mismatch: cmd=%d len=%d err=%v", cmd, len(addr), err)
+	}
+}
+
+func TestFramingTruncatedBodyReturnsUnexpectedEOF(t *testing.T) {
+	// Clean EOF at frame boundary still returns io.EOF.
+	if _, _, err := protocol.ReadRequest(bytes.NewReader(nil)); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadRequest(empty) = %v, want io.EOF", err)
+	}
+	if _, _, err := protocol.ReadResponse(bytes.NewReader(nil)); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadResponse(empty) = %v, want io.EOF", err)
+	}
+	if _, _, err := protocol.ReadUDPFrame(bytes.NewReader(nil), make([]byte, 16)); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadUDPFrame(empty) = %v, want io.EOF", err)
+	}
+
+	// Header-only truncated frames (non-zero body length, 0 body bytes before EOF) must return io.ErrUnexpectedEOF.
+	reqHdr := []byte{protocol.Version, protocol.CmdTCPDial, 0x00, 0x0a}
+	if _, _, err := protocol.ReadRequest(bytes.NewReader(reqHdr)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadRequest(header-only) = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, _, err := protocol.ReadRequest(bytes.NewReader(append(append([]byte(nil), reqHdr...), "123"...))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadRequest(partial-body) = %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	respHdr := []byte{protocol.StatusDialFailed, 0x00, 0x08}
+	if _, _, err := protocol.ReadResponse(bytes.NewReader(respHdr)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadResponse(header-only) = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, _, err := protocol.ReadResponse(bytes.NewReader(append(append([]byte(nil), respHdr...), "err"...))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadResponse(partial-body) = %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	udpHdr := []byte{0x00, 0x00, 0x00, 0x01, 0x00, 0x10}
+	dst := make([]byte, 32)
+	if _, _, err := protocol.ReadUDPFrame(bytes.NewReader(udpHdr), dst); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadUDPFrame(header-only) = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, _, err := protocol.ReadUDPFrame(bytes.NewReader(append(append([]byte(nil), udpHdr...), "abc"...)), dst); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadUDPFrame(partial-body) = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestValidateWSPath(t *testing.T) {
+	valid := []string{
+		"/",
+		"/ws",
+		"/ws-9f3a2c8e",
+		"/custom/ws/v2",
+		"/" + strings.Repeat("a", 511),
+	}
+	for _, p := range valid {
+		if err := protocol.ValidateWSPath(p); err != nil {
+			t.Fatalf("ValidateWSPath(%q) unexpected error: %v", p, err)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		path string
+	}{
+		{"empty", ""},
+		{"no leading slash", "ws"},
+		{"exceeds max len", "/" + strings.Repeat("a", 512)},
+		{"space", "/my ws"},
+		{"tab", "/ws\t1"},
+		{"cr", "/ws\r"},
+		{"lf", "/ws\n"},
+		{"query", "/ws?a=1"},
+		{"fragment", "/ws#frag"},
+		{"backslash", "/ws\\sub"},
+		{"nul", "/ws\x00"},
+		{"ctrl 0x1f", "/ws\x1f"},
+		{"del 0x7f", "/ws\x7f"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := protocol.ValidateWSPath(tc.path); err == nil {
+				t.Fatalf("expected ValidateWSPath(%q) to fail", tc.path)
+			}
+		})
 	}
 }
