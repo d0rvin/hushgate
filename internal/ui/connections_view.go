@@ -116,7 +116,6 @@ func (a *App) renderConnectionsView(c *mdui.Context, pal palette) {
 
 			now := time.Now()
 			for idx, item := range rows {
-				mdui.Divider(c)
 				a.renderConnRow(c, pal, item, isActiveView, now, idx)
 			}
 		})
@@ -212,7 +211,7 @@ func (a *App) renderConnRow(c *mdui.Context, pal palette, item model.ConnInfo, i
 	}
 
 	row := mdui.Row(c).Key(fmt.Sprintf("conn-%d-%d", item.ID, idx)).FillWidth().Padding(9, 14).Gap(8).
-		AlignItems(mdui.Center)
+		BorderWidth(1, 0, 0, 0).BorderColor(th.Border).AlignItems(mdui.Center)
 	if row.Hovered() {
 		row.Background(pal.pillBg)
 	}

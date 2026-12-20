@@ -534,7 +534,7 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 
 	mdui.Row(c).Fill().Background(pal.canvasBg).Children(func() {
 		// Left Pure Navigation Sidebar (Crisp white in light mode, distinct from cool gray canvas)
-		mdui.Column(c).Width(188).FillHeight().Background(pal.sidebarBg).Padding(16, 14).Justify(mdui.SpaceBetween).Children(func() {
+		mdui.Column(c).Width(189).FillHeight().Background(pal.sidebarBg).BorderWidth(0, 1, 0, 0).BorderColor(pal.cardBorder).Padding(16, 14).Justify(mdui.SpaceBetween).Children(func() {
 			mdui.Column(c).Gap(16).FillWidth().Children(func() {
 				// Brand Row with Vector Portal Gate Logo (always emerald green brand icon)
 				mdui.Row(c).Gap(10).AlignItems(mdui.Center).Padding(2, 4).Children(func() {
@@ -559,24 +559,25 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 			// Bottom Live Telemetry Card (soft pill container + live speed like Clash Verge)
 			cs := a.connSnapshot()
 			mdui.Column(c).Gap(10).FillWidth().Children(func() {
-				mdui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(pal.pillBg).Gap(5).Children(func() {
-					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
-						mdui.Text(c, a.tr("status.active_ports")).FontSize(12).TextColor(th.TextMuted)
-						portText := fmt.Sprintf("%d", snap.ActivePortCount)
-						portColor := th.TextMuted
-						if snap.Health == model.HealthReconnecting {
-							portText = a.tr("status.reconnecting")
-							portColor = th.Warning
-						} else if snap.ActivePortCount > 0 {
-							portColor = th.Success
-						}
-						mdui.Text(c, portText).FontSize(12).Bold().TextColor(portColor)
+				mdui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(pal.pillBg).Gap(7).Children(func() {
+					mdui.Column(c).FillWidth().Gap(5).Children(func() {
+						mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
+							mdui.Text(c, a.tr("status.active_ports")).FontSize(12).TextColor(th.TextMuted)
+							portText := fmt.Sprintf("%d", snap.ActivePortCount)
+							portColor := th.TextMuted
+							if snap.Health == model.HealthReconnecting {
+								portText = a.tr("status.reconnecting")
+								portColor = th.Warning
+							} else if snap.ActivePortCount > 0 {
+								portColor = th.Success
+							}
+							mdui.Text(c, portText).FontSize(12).Bold().TextColor(portColor)
+						})
+						mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
+							mdui.Text(c, a.tr("status.gateways")).FontSize(12).TextColor(th.TextMuted)
+							mdui.Text(c, fmt.Sprintf("%d / %d", snap.ReachableGatewayCount, len(snap.Config.Gateways))).FontSize(12).TextColor(th.Text)
+						})
 					})
-					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
-						mdui.Text(c, a.tr("status.gateways")).FontSize(12).TextColor(th.TextMuted)
-						mdui.Text(c, fmt.Sprintf("%d / %d", snap.ReachableGatewayCount, len(snap.Config.Gateways))).FontSize(12).TextColor(th.Text)
-					})
-					mdui.Box(c).FillWidth().Height(1).Background(pal.cardBorder).MarginY(2)
 					upCol := th.TextMuted
 					if cs.UploadSpeed > 0 {
 						upCol = th.Success
@@ -585,13 +586,15 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 					if cs.DownloadSpeed > 0 {
 						dnCol = th.Accent
 					}
-					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
-						mdui.Text(c, "↑").FontSize(11.5).Bold().TextColor(upCol)
-						mdui.Text(c, formatSpeed(cs.UploadSpeed)).FontSize(11.5).TextColor(upCol).NoWrap()
-					})
-					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
-						mdui.Text(c, "↓").FontSize(11.5).Bold().TextColor(dnCol)
-						mdui.Text(c, formatSpeed(cs.DownloadSpeed)).FontSize(11.5).TextColor(dnCol).NoWrap()
+					mdui.Column(c).FillWidth().Gap(5).PaddingTop(7).BorderWidth(1, 0, 0, 0).BorderColor(pal.cardBorder).Children(func() {
+						mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
+							mdui.Text(c, "↑").FontSize(11.5).Bold().TextColor(upCol)
+							mdui.Text(c, formatSpeed(cs.UploadSpeed)).FontSize(11.5).TextColor(upCol).NoWrap()
+						})
+						mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Children(func() {
+							mdui.Text(c, "↓").FontSize(11.5).Bold().TextColor(dnCol)
+							mdui.Text(c, formatSpeed(cs.DownloadSpeed)).FontSize(11.5).TextColor(dnCol).NoWrap()
+						})
 					})
 				})
 
@@ -604,9 +607,6 @@ func (a *App) viewMainWindow(c *mdui.Context) {
 				}
 			})
 		})
-
-		// Subtle vertical divider
-		mdui.Box(c).Width(1).FillHeight().Background(pal.cardBorder)
 
 		// Right Scrollable Cool-Gray Canvas with smooth directional page transition
 		tab, dir := a.getActiveTabAndDir()

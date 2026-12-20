@@ -225,7 +225,7 @@ func (a *App) renderGroupSection(c *mdui.Context, snap model.Snapshot, pal palet
 					Exit:         &mdui.Motion{Collapse: true, Y: -4, Opacity: 0},
 				}).Children(func() {
 				// Soft vertical hierarchy guide bar making Parent -> Child unmistakably clear
-				mdui.Box(c).Width(2).Radius(1).Background(pal.treeLine).MarginY(4)
+				mdui.Box(c).Width(2).Shrink(0).Radius(1).Background(pal.treeLine).MarginY(4)
 
 				mdui.Column(c).Grow(1).MinWidth(0).Children(func() {
 					if len(grp.Rules) == 0 {

@@ -36,9 +36,6 @@ func (a *App) renderLogsView(c *mdui.Context, snap model.Snapshot, pal palette) 
 	mdui.Column(c).FillWidth().Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
 		Shadow(0, 2, 8, 0, pal.cardShadow).Clip().Children(func() {
 		for idx, entry := range snap.Logs {
-			if idx > 0 {
-				mdui.Divider(c)
-			}
 			msgColor := th.TextMuted
 			switch entry.Level {
 			case "ok":
@@ -48,7 +45,11 @@ func (a *App) renderLogsView(c *mdui.Context, snap model.Snapshot, pal palette) 
 			case "error":
 				msgColor = th.Danger
 			}
-			mdui.Row(c).Key(idx).FillWidth().Padding(10, 16).Gap(12).AlignItems(mdui.Start).Children(func() {
+			row := mdui.Row(c).Key(idx).FillWidth().Padding(10, 16).Gap(12).AlignItems(mdui.Start)
+			if idx > 0 {
+				row.BorderWidth(1, 0, 0, 0).BorderColor(th.Border)
+			}
+			row.Children(func() {
 				mdui.Text(c, entry.FormatTime()).FontSize(12).TextColor(th.TextMuted).NoWrap()
 				mdui.Text(c, entry.Message).FontSize(12).TextColor(msgColor).Grow(1)
 			})
@@ -100,10 +101,9 @@ func (a *App) renderSettingsView(c *mdui.Context, snap model.Snapshot, pal palet
 			}
 		})
 
-		mdui.Divider(c)
-
 		// 2. Allow LAN (127.0.0.1 vs 0.0.0.0 live rebind, just like Clash)
-		mdui.Row(c).FillWidth().Padding(16, 18).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+		mdui.Row(c).FillWidth().Padding(16, 18).BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
 			mdui.Column(c).Grow(1).Gap(2).Children(func() {
 				mdui.Text(c, a.tr("settings.allow_lan")).FontSize(13).Bold().TextColor(th.Text)
 				mdui.Text(c, a.tr("settings.allow_lan_desc")).FontSize(12).TextColor(th.TextMuted)
@@ -116,10 +116,9 @@ func (a *App) renderSettingsView(c *mdui.Context, snap model.Snapshot, pal palet
 			}
 		})
 
-		mdui.Divider(c)
-
 		// 3. Launch at Login (OS native via mygo.App)
-		mdui.Row(c).FillWidth().Padding(16, 18).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+		mdui.Row(c).FillWidth().Padding(16, 18).BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
 			mdui.Column(c).Grow(1).Gap(2).Children(func() {
 				mdui.Text(c, a.tr("settings.autostart")).FontSize(13).Bold().TextColor(th.Text)
 				mdui.Text(c, a.tr("settings.autostart_desc")).FontSize(12).TextColor(th.TextMuted)
@@ -159,10 +158,9 @@ func (a *App) renderSettingsView(c *mdui.Context, snap model.Snapshot, pal palet
 			}
 		})
 
-		mdui.Divider(c)
-
 		// 2. Commit ID
-		mdui.Row(c).FillWidth().Padding(16, 18).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+		mdui.Row(c).FillWidth().Padding(16, 18).BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
 			mdui.Column(c).Grow(1).Gap(2).Children(func() {
 				mdui.Text(c, a.tr("settings.commit")).FontSize(13).Bold().TextColor(th.Text)
 				mdui.Text(c, a.tr("settings.commit_desc")).FontSize(12).TextColor(th.TextMuted)
@@ -259,9 +257,10 @@ func (a *App) renderAdvancedSettingsCard(c *mdui.Context, snap model.Snapshot, p
 		}
 
 		for idx, f := range fields {
-			mdui.Divider(c)
 			showErr := f.err != "" && (a.advFormSubmitted || a.advFormDirty[idx])
-			mdui.Row(c).Key(f.key).FillWidth().Padding(11, 18).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+			mdui.Row(c).Key(f.key).FillWidth().Padding(11, 18).
+				BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+				Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
 				mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 					mdui.Text(c, f.title).FontSize(12.5).Bold().TextColor(th.Text)
 					mdui.Text(c, f.desc).FontSize(11.5).TextColor(th.TextMuted)
@@ -281,10 +280,11 @@ func (a *App) renderAdvancedSettingsCard(c *mdui.Context, snap model.Snapshot, p
 			})
 		}
 
-		mdui.Divider(c)
 		curNorm := snap.Config.Settings.Normalize()
 		changed := !valid || parsed != curNorm
-		mdui.Row(c).FillWidth().Padding(12, 18).Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
+		mdui.Row(c).FillWidth().Padding(12, 18).
+			BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
 			if mdui.Button(c, a.tr("settings.adv_reset")).Clicked() {
 				defaults := model.DefaultSettings()
 				defaults.Language = snap.Config.Settings.Language

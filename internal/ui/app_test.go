@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -517,5 +518,57 @@ func TestFriendlyNetErrorV2AndI18nParity(t *testing.T) {
 	app.advUDPIdleSec = "abc"
 	if _, errs, ok := app.validateAdvancedSettingsForm(app.snap.Config.Settings); ok || errs[0] == "" || errs[5] == "" || errs[6] == "" {
 		t.Fatalf("expected invalid advanced settings fields to report errors, got ok=%v errs=%v", ok, errs)
+	}
+}
+
+func TestSettingsDividerThicknessConsistentAcrossLanguagesAndScales(t *testing.T) {
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.activeTab = "settings"
+	app.advSettingsOpen = true
+	app.syncAdvancedSettingsForm(app.snap.Config.Settings)
+
+	border := mdui.LightTheme().Border
+	for _, scale := range []float32{1.0, 1.25, 1.5, 2.0} {
+		wantPx := max(int(math.Round(float64(scale))), 1)
+		for _, lang := range []string{"zh", "en"} {
+			app.snap.Config.Settings.Language = lang
+			img := mdui.Render(app.viewMainWindow, mainWindowWidth, mainWindowHeight+360, scale)
+
+			if outDir := os.Getenv("HUSHGATE_SNAPSHOT_DIR"); outDir != "" && scale == 1.5 && lang == "en" {
+				_ = os.MkdirAll(outDir, 0o755)
+				if f, err := os.Create(filepath.Join(outDir, "settings_advanced_open_en.png")); err == nil {
+					_ = png.Encode(f, img)
+					_ = f.Close()
+				}
+			}
+
+			// Sample a text-free column inside the right-hand Settings cards.
+			x := int(math.Round(float64(640 * scale)))
+			var heights []int
+			inLine := false
+			startY := 0
+			for y := int(60 * scale); y < img.Bounds().Dy()-int(20*scale); y++ {
+				p := img.RGBAAt(x, y)
+				isBorder := p.R == border.R && p.G == border.G && p.B == border.B
+				if isBorder && !inLine {
+					inLine = true
+					startY = y
+				} else if !isBorder && inLine {
+					inLine = false
+					heights = append(heights, y-startY)
+				}
+			}
+			// 2 dividers in main settings card + 8 in expanded advanced card + 1 in version card = 11.
+			if len(heights) != 11 {
+				t.Fatalf("scale=%.2f lang=%s: expected 11 card dividers, found %d (%v)", scale, lang, len(heights), heights)
+			}
+			for i, h := range heights {
+				if h != wantPx {
+					t.Fatalf("scale=%.2f lang=%s: divider[%d] height = %dpx, want %dpx (all=%v)", scale, lang, i, h, wantPx, heights)
+				}
+			}
+		}
 	}
 }

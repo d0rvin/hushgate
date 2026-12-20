@@ -302,8 +302,8 @@ func (a *App) renderGatewayModal(c *mdui.Context, snap model.Snapshot, pal palet
 				})
 
 				if a.gwFormTLS {
-					mdui.Box(c).FillWidth().Height(1).Background(pal.cardBorder)
-					mdui.Row(c).FillWidth().Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+					mdui.Row(c).FillWidth().PaddingTop(8).BorderWidth(1, 0, 0, 0).BorderColor(pal.cardBorder).
+						Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
 						mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							mdui.Text(c, a.tr("modal.gw_tls_insecure")).FontSize(12.5).Bold().TextColor(th.Text)
 							mdui.Text(c, a.tr("modal.gw_tls_insecure_hint")).FontSize(11).TextColor(th.TextMuted)
