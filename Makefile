@@ -1,8 +1,12 @@
-DISTDIR        := $(CURDIR)/dist
-INSTALL_PATH   ?= /usr/local/bin
-UI_BINNAME     ?= hushgate
-SERVER_BINNAME ?= hushgate-server
-VERSION_PKG    := github.com/d0rvin/hushgate/internal/version
+DISTDIR             := $(CURDIR)/dist
+INSTALL_PATH        ?= /usr/local/bin
+UI_BINNAME          ?= hushgate
+SERVER_BINNAME      ?= hushgate-server
+APP_NAME            ?= HushGate
+APP_IDENTIFIER      ?= io.github.d0rvin.hushgate
+APPLE_SIGN_IDENTITY ?= -
+DEB_MAINTAINER      ?= HushGate <noreply@github.com>
+VERSION_PKG         := github.com/d0rvin/hushgate/internal/version
 
 TARGET_OS   := $(shell go env GOOS)
 TARGET_ARCH := $(shell go env GOARCH)
@@ -74,6 +78,14 @@ build-ui: icons
 	go run ./scripts/package.go -mode=build-ui \
 		-os "$(TARGET_OS)" -arch "$(TARGET_ARCH)" \
 		-ui-binname "$(UI_BINNAME)" \
+		-app-name "$(APP_NAME)" \
+		-bundle-id "$(APP_IDENTIFIER)" \
+		-version "$(RELEASE_VERSION)" \
+		-icon "assets/hushgate.icns" \
+		-sign "$(APPLE_SIGN_IDENTITY)" \
+		-linux-icon-png "assets/hushgate.png" \
+		-linux-icon-svg "assets/hushgate.svg" \
+		-deb-maintainer "$(DEB_MAINTAINER)" \
 		-dist-dir "$(DISTDIR)" \
 		-ldflags "$(LDFLAGS)" -win-ldflags "$(UI_WINDOWS_LDFLAGS)" \
 		-tags "$(TAGS)" -goflags "$(GOFLAGS)" -cgo "$(CGO_ENABLED)"
@@ -96,7 +108,7 @@ install: build-server
 	@install "$(DISTDIR)/$(SERVER_BINNAME)-$(TARGET_OS)-$(TARGET_ARCH)" "$(INSTALL_PATH)/$(SERVER_BINNAME)"
 
 # ------------------------------------------------------------------------------
-#  cross-compilation & release (flat binaries in ./dist; release adds 1-to-1 .sha256sum)
+#  cross-compilation & release (artifacts in ./dist: macOS .dmg, Linux .deb, Windows .exe; release adds 1-to-1 .sha256sum)
 
 .PHONY: build-cross
 build-cross: icons build-cross-ui build-cross-server
@@ -107,6 +119,14 @@ build-cross-ui: icons
 	go run ./scripts/package.go -mode=build-cross-ui \
 		-platforms "$(PLATFORMS)" \
 		-ui-binname "$(UI_BINNAME)" \
+		-app-name "$(APP_NAME)" \
+		-bundle-id "$(APP_IDENTIFIER)" \
+		-version "$(RELEASE_VERSION)" \
+		-icon "assets/hushgate.icns" \
+		-sign "$(APPLE_SIGN_IDENTITY)" \
+		-linux-icon-png "assets/hushgate.png" \
+		-linux-icon-svg "assets/hushgate.svg" \
+		-deb-maintainer "$(DEB_MAINTAINER)" \
 		-dist-dir "$(DISTDIR)" \
 		-ldflags "$(LDFLAGS)" -win-ldflags "$(UI_WINDOWS_LDFLAGS)" \
 		-tags "$(TAGS)" -goflags "$(GOFLAGS)" -cgo "$(CGO_ENABLED)"
@@ -185,6 +205,10 @@ info:
 	@echo Git Tag:           $(GIT_TAG)
 	@echo Git Commit:        $(GIT_COMMIT)
 	@echo Git Short SHA:     $(GIT_SHA)
+	@echo App Name:          $(APP_NAME)
+	@echo Bundle ID:         $(APP_IDENTIFIER)
+	@echo Apple Sign ID:     $(APPLE_SIGN_IDENTITY)
+	@echo Deb Maintainer:    $(DEB_MAINTAINER)
 	@echo Target Platform:   $(TARGET_OS)/$(TARGET_ARCH)
 	@echo Cross Platforms:   $(PLATFORMS)
 	@echo Output Dir:        $(DISTDIR)
@@ -193,14 +217,14 @@ info:
 .PHONY: help
 help:
 	@echo HushGate Makefile targets:
-	@echo   make build              Build host UI and server binaries into ./dist
+	@echo   make build              Build host UI (.dmg on macOS, .deb on Linux) and server into ./dist
 	@echo   make icons              Generate assets icons and Windows .syso resources
-	@echo   make build-cross        Cross-build all PLATFORMS binaries into ./dist
+	@echo   make build-cross        Cross-build all PLATFORMS artifacts into ./dist (macOS .dmg, Linux .deb)
 	@echo   make build-windows      Cross-build Windows UI and server binaries into ./dist
-	@echo   make build-darwin       Cross-build macOS UI and server binaries into ./dist
-	@echo   make build-linux        Cross-build Linux UI and server binaries into ./dist
-	@echo   make checksum           Generate per-binary .sha256sum files in ./dist
-	@echo   make release            Clean, cross-build all binaries, and generate .sha256sum in ./dist
+	@echo   make build-darwin       Cross-build macOS UI (.dmg) and server binaries into ./dist
+	@echo   make build-linux        Cross-build Linux UI (.deb) and server binaries into ./dist
+	@echo   make checksum           Generate per-artifact .sha256sum files in ./dist
+	@echo   make release            Clean, cross-build all artifacts, and generate .sha256sum in ./dist
 	@echo   make test               Run go vet and unit/integration tests with build ldflags
 	@echo   make test-1tb           Run full 1 TiB TLS 1.3 forwarding stress test
 	@echo   make info               Print resolved version, commit, platforms, and LDFLAGS
