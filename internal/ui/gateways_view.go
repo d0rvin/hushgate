@@ -11,7 +11,7 @@ import (
 	mdui "github.com/egoist/mygo/ui"
 )
 
-const serverDeployCmd = "hushgate-server --listen :8443"
+const serverDeployCmd = "hushgate-server --listen :8080"
 
 func (a *App) renderGatewaysView(c *mdui.Context, snap model.Snapshot, pal palette) {
 	th := c.Theme()
@@ -270,7 +270,7 @@ func (a *App) renderGatewayModal(c *mdui.Context, snap model.Snapshot, pal palet
 					}).FillWidth().Error(nameErr)
 
 					addrField := mdui.Field(c, a.tr("modal.gw_addr"), func() {
-						inp := mdui.TextInput(c, &a.gwFormAddr).FillWidth().Placeholder("127.0.0.1:8443 / tunnel.example.com").OnSubmit(submit)
+						inp := mdui.TextInput(c, &a.gwFormAddr).FillWidth().Placeholder("127.0.0.1:8080 / tunnel.example.com").OnSubmit(submit)
 						if inp.Changed() {
 							a.onGatewayAddrChanged()
 							parsedEP, parsedPath, _, rawAddrErr, rawCodeErr = a.validateGatewayInput(snap, a.gwFormAddr, a.gwFormCode, a.gwFormTLS, a.gwEditID)

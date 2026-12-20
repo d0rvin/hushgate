@@ -35,7 +35,7 @@ type GatewayConfig struct {
 	Name        string `json:"name"`
 	TLS         bool   `json:"tls"`                    // false = ws:// direct, true = wss:// over outer TLS
 	TLSInsecure bool   `json:"tls_insecure,omitempty"` // skip outer TLS certificate verification (for self-signed certs)
-	Endpoint    string `json:"endpoint"`               // host[:port], e.g. jump.corp.internal:8443 or tunnel.example.com
+	Endpoint    string `json:"endpoint"`               // host[:port], e.g. jump.corp.internal:8080 or tunnel.example.com
 	Path        string `json:"path"`                   // WebSocket path, e.g. /ws
 	PublicKey   string `json:"public_key"`             // 66-char base64url P-384 compressed public key
 	Token       string `json:"token"`                  // 256-bit pre-shared token

@@ -124,7 +124,7 @@ func TestIPv6PairingCodeAndGateway(t *testing.T) {
 func TestDualStackEndToEndAllProtocolsAndCrossStack(t *testing.T) {
 	requireIPv6Loopback(t)
 
-	// Start WS+Noise relay server on dual-stack ":0" (same default pattern as cmd/server --listen :8443).
+	// Start WS+Noise relay server on dual-stack ":0" (same default pattern as cmd/server --listen :8080).
 	id, err := noise.Generate()
 	if err != nil {
 		t.Fatalf("noise.Generate: %v", err)

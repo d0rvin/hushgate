@@ -93,7 +93,7 @@ go build -trimpath -ldflags "-w -s -H=windowsgui" -o hushgate.exe ./cmd/ui
 在跳板机或远端主机上运行：
 
 ```sh
-hushgate-server --listen :8443
+hushgate-server --listen :8080
 ```
 
 首次启动会在 `~/.hushgate-server` 生成并持久化 P-384 静态私钥与 256 位令牌，并在终端输出配对码：
@@ -101,7 +101,7 @@ hushgate-server --listen :8443
 ```plain
 ============================================================
 HushGate Relay Server v1.0.0 (3d6e41f) [linux/amd64]
-Listening   : http://[::]:8443/ws (plain HTTP/WS + Noise_NKpsk0)
+Listening   : http://[::]:8080/ws (plain HTTP/WS + Noise_NKpsk0)
 Data Dir    : /home/user/.hushgate-server
 Public Key  : <66-char base64url P-384 public key>
 Allow CIDR  : (unrestricted)
@@ -117,7 +117,7 @@ hg_<base64url...>
 ### 2. 在桌面客户端添加网关
 
 1. 启动 `hushgate`，切换到 **网关** 页面，点击 **+ 添加网关**。
-2. 填写 **服务器地址**（格式为 `host[:port][/path]`，例如直连填写 `192.0.2.10:8443`，反代填写 `tunnel.example.com`，无需填写 `ws://` 或 `wss://`）。
+2. 填写 **服务器地址**（格式为 `host[:port][/path]`，例如直连填写 `192.0.2.10:8080`，反代填写 `tunnel.example.com`，无需填写 `ws://` 或 `wss://`）。
 3. 粘贴终端输出的 `hg_...` **配对码**并保存。
 
 ### 3. 创建分组并添加端口映射
@@ -131,14 +131,14 @@ hg_<base64url...>
 `hushgate-server` 仅监听明文 HTTP/WebSocket，所有数据均由内层 Noise 协议完成端到端加密与认证。若需通过公网 HTTPS/WSS（443 端口）接入，建议绑定本机回环地址并配置随机路径，在前端部署 Nginx、Caddy 或支持 WebSocket 的 CDN：
 
 ```sh
-hushgate-server --listen 127.0.0.1:8443 --path /ws-9f3a2c8e --allow-cidr 10.0.0.0/8
+hushgate-server --listen 127.0.0.1:8080 --path /ws-9f3a2c8e --allow-cidr 10.0.0.0/8
 ```
 
 Nginx 配置示例：
 
 ```nginx
 location = /ws-9f3a2c8e {
-    proxy_pass http://127.0.0.1:8443;
+    proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -153,7 +153,7 @@ Caddyfile 示例：
 
 ```caddyfile
 tunnel.example.com {
-    reverse_proxy /ws-9f3a2c8e 127.0.0.1:8443
+    reverse_proxy /ws-9f3a2c8e 127.0.0.1:8080
 }
 ```
 
@@ -181,7 +181,7 @@ Usage of hushgate-server:
   -keepalive duration
     	Yamux keepalive interval (1s-60s) (default 5s)
   -listen string
-    	Plain HTTP/WebSocket listen address (e.g. :8443 or 127.0.0.1:8443 behind reverse proxy) (default ":8443")
+    	Plain HTTP/WebSocket listen address (e.g. :8080 or 127.0.0.1:8080 behind reverse proxy) (default ":8080")
   -max-handshakes int
     	Max concurrent pre-auth handshakes (1-4096) (default 64)
   -path string
@@ -204,7 +204,7 @@ Go 标准 `flag` 包同时兼容单横杠（`-listen`）与双横杠（`--listen
 
 | 参数 | 默认值 | 合法范围 / 说明 |
 | --- | --- | --- |
-| `--listen` | `:8443` | 明文 HTTP/WebSocket 监听地址 |
+| `--listen` | `:8080` | 明文 HTTP/WebSocket 监听地址 |
 | `--path` | `/ws` | 若省略前导 `/` 会自动补全（留空回退为 `/ws`），最长 512 字节，禁止空白字符、控制字符、`?`、`#`、`\` |
 | `--data-dir` | `~/.hushgate-server` | 无法获取用户主目录时回退到 `.hushgate-server` |
 | `--allow-cidr` | `""`（不限制） | 逗号分隔的 IPv4/IPv6 CIDR 列表，如 `10.0.0.0/8,fd00::/8` |

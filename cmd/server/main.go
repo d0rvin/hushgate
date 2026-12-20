@@ -60,7 +60,7 @@ func validateServerFlags(v serverFlagValues) error {
 
 func main() {
 	var (
-		listenAddr       = flag.String("listen", ":8443", "Plain HTTP/WebSocket listen address (e.g. :8443 or 127.0.0.1:8443 behind reverse proxy)")
+		listenAddr       = flag.String("listen", ":8080", "Plain HTTP/WebSocket listen address (e.g. :8080 or 127.0.0.1:8080 behind reverse proxy)")
 		wsPath           = flag.String("path", "/ws", "WebSocket endpoint path (consider a random path like /ws-9f3a2c8e)")
 		dataDir          = flag.String("data-dir", defaultDataDir(), "Directory to persist Noise static key (noise.key) and 256-bit token")
 		allowCIDR        = flag.String("allow-cidr", "", "Optional comma-separated CIDR allowlist for target addresses (e.g. 10.0.0.0/8,172.16.0.0/12)")

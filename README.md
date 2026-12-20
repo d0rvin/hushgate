@@ -93,7 +93,7 @@ go build -trimpath -ldflags "-w -s -H=windowsgui" -o hushgate.exe ./cmd/ui
 Run `hushgate-server` on your jump host or bastion:
 
 ```sh
-hushgate-server --listen :8443
+hushgate-server --listen :8080
 ```
 
 On first launch it generates a persistent P-384 Noise static key and 256-bit token under `~/.hushgate-server`, then prints a single-token pairing code:
@@ -101,7 +101,7 @@ On first launch it generates a persistent P-384 Noise static key and 256-bit tok
 ```plain
 ============================================================
 HushGate Relay Server v1.0.0 (3d6e41f) [linux/amd64]
-Listening   : http://[::]:8443/ws (plain HTTP/WS + Noise_NKpsk0)
+Listening   : http://[::]:8080/ws (plain HTTP/WS + Noise_NKpsk0)
 Data Dir    : /home/user/.hushgate-server
 Public Key  : <66-char base64url P-384 public key>
 Allow CIDR  : (unrestricted)
@@ -117,7 +117,7 @@ Double-click the `hg_...` line to copy it in one click. The pairing code stays u
 ### 2. Add the gateway in the desktop client
 
 1. Launch `hushgate`, open **Gateways**, and click **+ Add Gateway**.
-2. Enter the **Server Address** (`host[:port][/path]`, e.g. `192.0.2.10:8443` for direct `ws://` or `tunnel.example.com` behind an HTTPS reverse proxy). Do not include `ws://` or `wss://`.
+2. Enter the **Server Address** (`host[:port][/path]`, e.g. `192.0.2.10:8080` for direct `ws://` or `tunnel.example.com` behind an HTTPS reverse proxy). Do not include `ws://` or `wss://`.
 3. Paste the `hg_...` **Pairing Code** and save.
 
 ### 3. Create a group and port mappings
@@ -131,14 +131,14 @@ Double-click the `hg_...` line to copy it in one click. The pairing code stays u
 `hushgate-server` intentionally serves plain HTTP/WebSocket while encrypting all traffic end-to-end inside the Noise layer. For public exposure over HTTPS/WSS (port 443), bind it to loopback with a custom path and place Nginx, Caddy, or a WebSocket-capable CDN in front:
 
 ```sh
-hushgate-server --listen 127.0.0.1:8443 --path /ws-9f3a2c8e --allow-cidr 10.0.0.0/8
+hushgate-server --listen 127.0.0.1:8080 --path /ws-9f3a2c8e --allow-cidr 10.0.0.0/8
 ```
 
 Example Nginx location block:
 
 ```nginx
 location = /ws-9f3a2c8e {
-    proxy_pass http://127.0.0.1:8443;
+    proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -153,7 +153,7 @@ Example Caddyfile:
 
 ```caddyfile
 tunnel.example.com {
-    reverse_proxy /ws-9f3a2c8e 127.0.0.1:8443
+    reverse_proxy /ws-9f3a2c8e 127.0.0.1:8080
 }
 ```
 
@@ -181,7 +181,7 @@ Usage of hushgate-server:
   -keepalive duration
     	Yamux keepalive interval (1s-60s) (default 5s)
   -listen string
-    	Plain HTTP/WebSocket listen address (e.g. :8443 or 127.0.0.1:8443 behind reverse proxy) (default ":8443")
+    	Plain HTTP/WebSocket listen address (e.g. :8080 or 127.0.0.1:8080 behind reverse proxy) (default ":8080")
   -max-handshakes int
     	Max concurrent pre-auth handshakes (1-4096) (default 64)
   -path string
@@ -204,7 +204,7 @@ Go's `flag` package accepts both single-dash (`-listen`) and double-dash (`--lis
 
 | Flag | Default | Valid Range / Notes |
 | --- | --- | --- |
-| `--listen` | `:8443` | Plain HTTP/WebSocket TCP listen address |
+| `--listen` | `:8080` | Plain HTTP/WebSocket TCP listen address |
 | `--path` | `/ws` | Leading `/` is auto-prepended if omitted (empty falls back to `/ws`); max 512 bytes; no whitespace, control chars, `?`, `#`, or `\` |
 | `--data-dir` | `~/.hushgate-server` | Falls back to `.hushgate-server` if home dir is unavailable |
 | `--allow-cidr` | `""` (unrestricted) | Comma-separated IPv4/IPv6 CIDRs, e.g. `10.0.0.0/8,fd00::/8` |
