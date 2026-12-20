@@ -38,7 +38,7 @@ func TestTCPDataIntegrityLargeStreamSHA256(t *testing.T) {
 
 	srvRecvHashCh := make(chan string, 1)
 	srvSendHashCh := make(chan string, 1)
-	srvErrCh := make(chan error, 1)
+	srvErrCh := make(chan error, 2)
 
 	go func() {
 		conn, err := targetLn.Accept()
@@ -158,14 +158,25 @@ func TestTCPDataIntegrityLargeStreamSHA256(t *testing.T) {
 	for err := range cliErrCh {
 		t.Fatal(err)
 	}
+	var srvRecvHash, srvSendHash string
+	recvCh, sendCh := srvRecvHashCh, srvSendHashCh
+	for recvCh != nil || sendCh != nil {
+		select {
+		case err := <-srvErrCh:
+			t.Fatal(err)
+		case h := <-recvCh:
+			srvRecvHash = h
+			recvCh = nil
+		case h := <-sendCh:
+			srvSendHash = h
+			sendCh = nil
+		}
+	}
 	select {
 	case err := <-srvErrCh:
 		t.Fatal(err)
 	default:
 	}
-
-	srvRecvHash := <-srvRecvHashCh
-	srvSendHash := <-srvSendHashCh
 	if clientSendHash != srvRecvHash {
 		t.Fatalf("UPLOAD DATA CORRUPTION: client SHA256=%s != server SHA256=%s", clientSendHash, srvRecvHash)
 	}
@@ -473,10 +484,35 @@ func TestUDPStressBoundaryAndNoCrossTalk(t *testing.T) {
 }
 
 // TestUDPLRUEvictionAndIdleCleanup confirms bounded resource caps under session overflow
-// and clean goroutine reclamation after idle expiry.
+// and clean goroutine/session reclamation after idle expiry on BOTH client and server.
 func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
-	_, id, srvAddr := startTestServer(t, "")
-	sess := startConnectedGateway(t, srvAddr, id)
+	id, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate: %v", err)
+	}
+	udpOpts := tunnel.UDPOptions{
+		MaxSessions: 8,
+		IdleTimeout: 300 * time.Millisecond,
+		SweepPeriod: 80 * time.Millisecond,
+	}
+	srv := tunnel.NewServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/ws",
+		Token:      id.Token,
+		NoiseKey:   id.PrivateKey,
+		KeepAlive:  2 * time.Second,
+		UDPOptions: udpOpts,
+	})
+	srvBound, err := srv.Start()
+	if err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	sess := startConnectedGateway(t, srvBound.String(), id)
 
 	remoteUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	defer func() { _ = remoteUDP.Close() }()
@@ -491,15 +527,18 @@ func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
 		}
 	}()
 
-	udpLn, err := tunnel.StartUDPListener("127.0.0.1:0", remoteUDP.LocalAddr().String(), sess, tunnel.UDPOptions{
-		MaxSessions: 8,
-		IdleTimeout: 300 * time.Millisecond,
-		SweepPeriod: 80 * time.Millisecond,
+	tracker := tunnel.NewConnTracker(nil)
+	udpLn, err := tunnel.StartUDPListenerTracked("127.0.0.1:0", remoteUDP.LocalAddr().String(), sess, udpOpts, tracker, tunnel.ConnMeta{
+		RuleID: "r-lru",
 	})
 	if err != nil {
-		t.Fatalf("StartUDPListener: %v", err)
+		t.Fatalf("StartUDPListenerTracked: %v", err)
 	}
 	defer func() { _ = udpLn.Close() }()
+
+	// Baseline goroutines after tunnel + listener are up (before session overflow).
+	time.Sleep(50 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
 
 	// Blast 25 distinct UDP sockets (> MaxSessions=8) to exercise LRU eviction cleanly.
 	buf := make([]byte, 256)
@@ -516,10 +555,28 @@ func TestUDPLRUEvictionAndIdleCleanup(t *testing.T) {
 		if err != nil || string(buf[:n]) != msg {
 			t.Fatalf("client %d failed under LRU eviction: got %q err=%v", i, string(buf[:n]), err)
 		}
+		if active := len(tracker.Snapshot().Active); active > udpOpts.MaxSessions {
+			t.Fatalf("client %d exceeded MaxSessions=%d: active=%d", i, udpOpts.MaxSessions, active)
+		}
+	}
+	if closedCount := len(tracker.Snapshot().Closed); closedCount < 25-udpOpts.MaxSessions {
+		t.Fatalf("expected at least %d LRU-evicted sessions in closed history, got %d", 25-udpOpts.MaxSessions, closedCount)
 	}
 
-	// Wait past IdleTimeout so sweeper evicts all idle sessions cleanly.
-	time.Sleep(550 * time.Millisecond)
+	// Wait past IdleTimeout so both client and server sweepers evict all idle sessions cleanly.
+	sweepDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sweepDeadline) && len(tracker.Snapshot().Active) > 0 {
+		time.Sleep(40 * time.Millisecond)
+	}
+	if active := len(tracker.Snapshot().Active); active != 0 {
+		t.Fatalf("expected 0 active UDP sessions after idle sweep, got %d", active)
+	}
+	// Allow server-side readPeerLoop goroutines to finish winding down after idle sweep.
+	time.Sleep(150 * time.Millisecond)
+	if delta := runtime.NumGoroutine() - baseGoroutines; delta > 6 {
+		t.Fatalf("expected server/client UDP goroutines reclaimed after idle sweep: base=%d after=%d delta=%d",
+			baseGoroutines, runtime.NumGoroutine(), delta)
+	}
 
 	// Verify fresh traffic still works cleanly after full idle sweep.
 	c, _ := net.Dial("udp", udpLn.Addr())

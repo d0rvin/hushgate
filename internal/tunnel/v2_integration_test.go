@@ -2138,11 +2138,22 @@ func TestV2Forward1TB(t *testing.T) {
 
 	// Periodic telemetry reporter (every 15s in 1TB mode, 5s in smoke mode).
 	progressDone := make(chan struct{})
+	var progressWG sync.WaitGroup
+	var stopProgressOnce sync.Once
+	stopProgress := func() {
+		stopProgressOnce.Do(func() {
+			close(progressDone)
+			progressWG.Wait()
+		})
+	}
+	defer stopProgress()
 	progressInterval := 5 * time.Second
 	if full1TB {
 		progressInterval = 15 * time.Second
 	}
+	progressWG.Add(1)
 	go func() {
+		defer progressWG.Done()
 		ticker := time.NewTicker(progressInterval)
 		defer ticker.Stop()
 		lastBytes := int64(0)
@@ -2273,7 +2284,7 @@ func TestV2Forward1TB(t *testing.T) {
 
 	wg.Wait()
 	if err := targetSrv.waitCompleted(int64(numStreams), 30*time.Second); err != nil {
-		close(progressDone)
+		stopProgress()
 		srvLogMu.Lock()
 		logDump := srvLogs.String()
 		srvLogMu.Unlock()
@@ -2281,7 +2292,7 @@ func TestV2Forward1TB(t *testing.T) {
 			err, sessConnects.Load(), sessDisconnects.Load(), logDump)
 	}
 	elapsed := time.Since(startTime)
-	close(progressDone)
+	stopProgress()
 
 	// Clean teardown of entire stack after all streams are 100% verified on both ends.
 	_ = tcpLn.Close()

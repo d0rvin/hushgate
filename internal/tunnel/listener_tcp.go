@@ -93,14 +93,31 @@ func (l *TCPListener) Close() error {
 
 func (l *TCPListener) acceptLoop() {
 	defer l.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := l.ln.AcceptTCP()
 		if err != nil {
 			if l.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff *= 2
+				if backoff > 200*time.Millisecond {
+					backoff = 200 * time.Millisecond
+				}
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-l.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
+		backoff = 0
 		_ = conn.SetKeepAlive(true)
 		go l.handleConn(conn)
 	}

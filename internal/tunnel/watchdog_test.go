@@ -2,18 +2,23 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/d0rvin/hushgate/internal/model"
 	"github.com/d0rvin/hushgate/internal/noise"
+	"github.com/d0rvin/hushgate/internal/protocol"
+	"github.com/hashicorp/yamux"
 )
 
 type syncBuffer struct {
@@ -366,13 +371,345 @@ func TestProbeOrReconnectTearsDownBlackholedSession(t *testing.T) {
 		t.Fatalf("blackhole detection stalled too long (%v)", elapsed)
 	}
 
-	// Client must open conn#2 through the proxy and reach GatewayConnected again.
+	// Client must open conn#2 through the proxy and reach GatewayConnected again
+	// without any stale trigger tearing down conn#2 to open conn#3.
 	reconnectDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(reconnectDeadline) {
 		if connNum.Load() >= 2 && sess.Status().State == model.GatewayConnected {
+			time.Sleep(150 * time.Millisecond)
+			if got := connNum.Load(); got != 2 {
+				t.Fatalf("stale trigger caused extra reconnect after blackhole teardown: got %d conns, want 2", got)
+			}
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("session did not reconnect after blackhole teardown (conns=%d, state=%v)", connNum.Load(), sess.Status().State)
+}
+
+func TestProbeOrReconnectClosedAndMidDialDoesNotKillNewSession(t *testing.T) {
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("noise: %v", err)
+	}
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/ws",
+		Token:      id.Token,
+		NoiseKey:   id.PrivateKey,
+		KeepAlive:  5 * time.Second,
+	})
+	srvAddr, err := srv.Start()
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(t.Context()) }()
+
+	// Proxy delays forwarding the first connection so ProbeOrReconnect runs mid-dialOnce.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+
+	var connCount atomic.Int32
+	midDial := make(chan struct{}, 1)
+	releaseDial := make(chan struct{})
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			n := connCount.Add(1)
+			go func(cli net.Conn, idx int32) {
+				defer func() { _ = cli.Close() }()
+				if idx == 1 {
+					select {
+					case midDial <- struct{}{}:
+					default:
+					}
+					<-releaseDial
+				}
+				up, err := net.DialTimeout("tcp", srvAddr.String(), 3*time.Second)
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); _, _ = io.Copy(up, cli) }()
+				go func() { defer wg.Done(); _, _ = io.Copy(cli, up) }()
+				wg.Wait()
+			}(c, n)
+		}
+	}()
+
+	sess, err := NewGatewaySession(model.GatewayConfig{
+		ID: "gw-mid", Name: "mid-dial", TLS: false, Endpoint: proxyLn.Addr().String(),
+		Path: "/ws", PublicKey: id.PublicKey, Token: id.Token,
+	}, SessionOptions{
+		KeepAlive:        5 * time.Second,
+		HandshakeTimeout: 4 * time.Second,
+		MinBackoff:       100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewaySession: %v", err)
+	}
+	sess.Start()
+
+	// Wait until dialOnce() is actively in flight (g.session == nil), then fire ProbeOrReconnect.
+	select {
+	case <-midDial:
+	case <-time.After(3 * time.Second):
+		close(releaseDial)
+		sess.Close()
+		t.Fatalf("proxy never received initial dial")
+	}
+	if !sess.ProbeOrReconnect("OS network online", 500*time.Millisecond) {
+		close(releaseDial)
+		sess.Close()
+		t.Fatalf("expected ProbeOrReconnect to return true while dialing (sess==nil)")
+	}
+	close(releaseDial)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && sess.Status().State != model.GatewayConnected {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := sess.Status().State; st != model.GatewayConnected {
+		sess.Close()
+		t.Fatalf("gateway did not connect, state=%v", st)
+	}
+	// Freshly established session#1 MUST NOT be torn down by the mid-dial ProbeOrReconnect.
+	time.Sleep(200 * time.Millisecond)
+	if got := connCount.Load(); got != 1 {
+		sess.Close()
+		t.Fatalf("mid-dial ProbeOrReconnect tore down newly connected session: conns=%d, want 1", got)
+	}
+
+	// Closed session must return false from ProbeOrReconnect without queueing triggers.
+	sess.Close()
+	if sess.ProbeOrReconnect("after-close", 200*time.Millisecond) {
+		t.Fatalf("expected ProbeOrReconnect on closed GatewaySession to return false")
+	}
+}
+
+func TestWaitSessionClosedReadyChNoSpinAndTimingUpdate(t *testing.T) {
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("noise: %v", err)
+	}
+	g, err := NewGatewaySession(model.GatewayConfig{
+		ID: "gw-wait", Name: "wait-gw", Endpoint: "127.0.0.1:1", Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
+	}, SessionOptions{
+		ReconnectGrace: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewaySession: %v", err)
+	}
+	defer g.cancel()
+
+	// Attach an already-closed yamux.Session so g.session != nil && g.session.IsClosed()
+	// while g.readyCh is already closed (simulating the window before detachSession runs).
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	ymCfg := yamux.DefaultConfig()
+	ymCfg.EnableKeepAlive = false
+	ymCfg.LogOutput = io.Discard
+	ymSess, err := yamux.Client(c1, ymCfg)
+	if err != nil {
+		t.Fatalf("yamux.Client: %v", err)
+	}
+	_ = ymSess.Close()
+
+	g.started.Store(true)
+	g.attachSession(ymSess, nil)
+
+	// Concurrently update timing options to exercise synchronized ReconnectGrace access.
+	stopUpdate := make(chan struct{})
+	var updWG sync.WaitGroup
+	updWG.Add(1)
+	go func() {
+		defer updWG.Done()
+		for {
+			select {
+			case <-stopUpdate:
+				return
+			default:
+				g.UpdateTimingOptions(SessionOptions{ReconnectGrace: 80 * time.Millisecond})
+			}
+		}
+	}()
+
+	start := time.Now()
+	_, err = g.WaitSession(context.Background(), 0)
+	elapsed := time.Since(start)
+	close(stopUpdate)
+	updWG.Wait()
+
+	if err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("expected reconnect timeout when attached session stays closed, got err=%v", err)
+	}
+	if elapsed < 50*time.Millisecond || elapsed > 1*time.Second {
+		t.Fatalf("WaitSession elapsed=%v out of expected bounded grace window (~80ms)", elapsed)
+	}
+}
+
+func TestOnGatewayStateChangeReadsAuthoritativeState(t *testing.T) {
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("noise: %v", err)
+	}
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/ws",
+		Token:      id.Token,
+		NoiseKey:   id.PrivateKey,
+		KeepAlive:  5 * time.Second,
+	})
+	boundAddr, err := srv.Start()
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(t.Context()) }()
+
+	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("free port: %v", err)
+	}
+	localPort := tmpLn.Addr().(*net.TCPAddr).Port
+	_ = tmpLn.Close()
+
+	cfg := model.DefaultConfig()
+	cfg.Gateways = []model.GatewayConfig{{
+		ID: "gw-auth", Name: "auth-gw", Endpoint: boundAddr.String(), Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
+	}}
+	cfg.Groups = []model.GroupConfig{{
+		ID: "grp-auth", Name: "auth-grp", GatewayID: "gw-auth", Enabled: true,
+		Rules: []model.RuleConfig{{
+			ID: "r-auth", Name: "r", Proto: model.ProtoTCP,
+			LocalPort: localPort, RemoteAddr: "127.0.0.1:9", Enabled: true,
+		}},
+	}}
+
+	eng := NewEngine(cfg, nil)
+	eng.Start()
+	defer eng.Stop()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := eng.Snapshot()
+		if snap.Gateways["gw-auth"].State == model.GatewayConnected && snap.Rules["r-auth"].Listening {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if snap := eng.Snapshot(); snap.Gateways["gw-auth"].State != model.GatewayConnected || !snap.Rules["r-auth"].Listening {
+		t.Fatalf("expected connected gateway + listening rule, got gw=%+v rule=%+v", snap.Gateways["gw-auth"], snap.Rules["r-auth"])
+	}
+
+	eng.mu.Lock()
+	sess := eng.sessions["gw-auth"]
+	// Even if gwStatus was transiently older, onGatewayStateChange must read authoritative sess.Status().
+	eng.gwStatus["gw-auth"] = model.GatewayStatus{ID: "gw-auth", State: model.GatewayConnecting}
+	eng.mu.Unlock()
+
+	eng.onGatewayStateChange("gw-auth", sess)
+	after := eng.Snapshot()
+	if after.Gateways["gw-auth"].State != model.GatewayConnected || !after.Rules["r-auth"].Listening {
+		t.Fatalf("expected authoritative Connected state and active listener preserved, got gw=%+v rule=%+v",
+			after.Gateways["gw-auth"], after.Rules["r-auth"])
+	}
+}
+
+type localizedErrnoErr struct {
+	msg   string
+	errno syscall.Errno
+}
+
+func (e localizedErrnoErr) Error() string { return e.msg }
+func (e localizedErrnoErr) Unwrap() error { return e.errno }
+
+func TestIsHardBindErrorLocaleIndependentErrno(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if !isHardBindError(localizedErrnoErr{msg: "通常每个套接字地址只允许使用一次。", errno: syscall.Errno(10048)}) {
+			t.Fatalf("expected localized Windows WSAEADDRINUSE (10048) to be treated as hard bind error")
+		}
+		if !isHardBindError(localizedErrnoErr{msg: "以一种访问权限不允许的方式做了一个访问套接字的尝试。", errno: syscall.Errno(10013)}) {
+			t.Fatalf("expected localized Windows WSAEACCES (10013) to be treated as hard bind error")
+		}
+		if isHardBindError(localizedErrnoErr{msg: "在其上下文中，该请求的地址无效。", errno: syscall.Errno(10049)}) {
+			t.Fatalf("expected WSAEADDRNOTAVAIL (10049) NOT to be treated as hard bind error")
+		}
+	} else {
+		for _, errno := range []syscall.Errno{syscall.EADDRINUSE, syscall.EACCES, syscall.EPERM} {
+			if !isHardBindError(localizedErrnoErr{msg: "localized bind error", errno: errno}) {
+				t.Fatalf("expected POSIX errno %v to be treated as hard bind error", errno)
+			}
+		}
+	}
+}
+
+func TestReconcileStoppedGuardAndDeleteGatewayStatusCleanup(t *testing.T) {
+	id, err := noise.LoadOrGenerate(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("noise: %v", err)
+	}
+	code := protocol.FormatPairingCode(protocol.PairingInfo{
+		Path: "/ws", PublicKey: id.PublicKey, Token: id.Token,
+	})
+
+	cfg := model.DefaultConfig()
+	cfg.Gateways = []model.GatewayConfig{{
+		ID: "gw-del", Name: "del-gw", Endpoint: "127.0.0.1:1", Path: "/ws",
+		PublicKey: id.PublicKey, Token: id.Token,
+	}}
+	cfg.Groups = []model.GroupConfig{{
+		ID: "grp-del", Name: "del-grp", GatewayID: "gw-del", Enabled: true,
+	}}
+
+	eng := NewEngine(cfg, nil)
+	eng.Start()
+
+	// Wait briefly so session exists, then delete gateway and verify gwStatus entry is removed.
+	eng.mu.Lock()
+	_, hadSess := eng.sessions["gw-del"]
+	eng.mu.Unlock()
+	if !hadSess {
+		eng.Stop()
+		t.Fatalf("expected active session for gw-del")
+	}
+	if err := eng.DeleteGateway("gw-del"); err != nil {
+		eng.Stop()
+		t.Fatalf("DeleteGateway: %v", err)
+	}
+	eng.mu.Lock()
+	_, hasStaleStatus := eng.gwStatus["gw-del"]
+	eng.mu.Unlock()
+	if hasStaleStatus {
+		eng.Stop()
+		t.Fatalf("DeleteGateway left stale gwStatus entry after stopping active session")
+	}
+
+	// Stop the engine, then invoke mutators; reconcileLocked must NOT resurrect sessions or listeners.
+	eng.Stop()
+	gw, err := eng.AddGatewayFromPairing("post-stop", "127.0.0.1:1", code, false, false)
+	if err != nil {
+		t.Fatalf("AddGatewayFromPairing: %v", err)
+	}
+	if _, err := eng.UpsertGroup("", "post-stop-grp", gw.ID); err != nil {
+		t.Fatalf("UpsertGroup: %v", err)
+	}
+	eng.SetPausedAll(false)
+
+	eng.mu.Lock()
+	sessCount := len(eng.sessions)
+	lnCount := len(eng.listeners)
+	eng.mu.Unlock()
+	if sessCount != 0 || lnCount != 0 {
+		t.Fatalf("post-Stop mutators leaked resources: sessions=%d listeners=%d", sessCount, lnCount)
+	}
 }

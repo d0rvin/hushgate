@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/d0rvin/hushgate/internal/model"
@@ -64,7 +66,7 @@ func (rr *ruleRuntime) close() {
 // package; UIs subscribe to state changes, read immutable Snapshots, and invoke commands.
 type Engine struct {
 	mu        sync.Mutex
-	saveMu    sync.Mutex // serializes disk/keyring persistence outside e.mu
+	saveMu    sync.Mutex // serializes config mutations & disk/keyring persistence (lock order: saveMu -> mu)
 	cfg       model.AppConfig
 	persister ConfigPersister
 	pausedAll bool
@@ -332,15 +334,21 @@ func (e *Engine) AddGatewayFromPairing(name, address, pairingCode string, useTLS
 		PublicKey:   info.PublicKey,
 		Token:       info.Token,
 	}
-	e.mu.Lock()
-	e.cfg.Gateways = append(e.cfg.Gateways, gw)
-	e.appendLogLocked("ok", fmt.Sprintf("Added gateway %q (%s)", gw.Name, gw.Endpoint))
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err = e.persistConfig(cfgCopy)
+	_, err = e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			next.Gateways = append(next.Gateways, gw)
+			return true, nil
+		},
+		func() {
+			e.appendLogLocked("ok", fmt.Sprintf("Added gateway %q (%s)", gw.Name, gw.Endpoint))
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return model.GatewayConfig{}, err
+	}
 	e.notify()
-	return gw, err
+	return gw, nil
 }
 
 func (e *Engine) UpdateGatewayFromPairing(id, name, address, pairingCode string, useTLS, tlsInsecure bool) (model.GatewayConfig, error) {
@@ -359,57 +367,63 @@ func (e *Engine) UpdateGatewayFromPairing(id, name, address, pairingCode string,
 	if !useTLS {
 		tlsInsecure = false
 	}
-	e.mu.Lock()
 	var oldGW, updated model.GatewayConfig
-	found := false
-	for i := range e.cfg.Gateways {
-		if e.cfg.Gateways[i].ID == id {
-			oldGW = e.cfg.Gateways[i]
-			e.cfg.Gateways[i].Name = name
-			e.cfg.Gateways[i].TLS = useTLS
-			e.cfg.Gateways[i].TLSInsecure = tlsInsecure
-			e.cfg.Gateways[i].Endpoint = endpoint
-			e.cfg.Gateways[i].Path = wsPath
-			e.cfg.Gateways[i].PublicKey = info.PublicKey
-			e.cfg.Gateways[i].Token = info.Token
-			updated = e.cfg.Gateways[i]
-			found = true
+	_, err = e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			for i := range next.Gateways {
+				if next.Gateways[i].ID == id {
+					oldGW = next.Gateways[i]
+					next.Gateways[i].Name = name
+					next.Gateways[i].TLS = useTLS
+					next.Gateways[i].TLSInsecure = tlsInsecure
+					next.Gateways[i].Endpoint = endpoint
+					next.Gateways[i].Path = wsPath
+					next.Gateways[i].PublicKey = info.PublicKey
+					next.Gateways[i].Token = info.Token
+					updated = next.Gateways[i]
+					return true, nil
+				}
+			}
+			return false, fmt.Errorf("gateway %q not found", id)
+		},
+		func() {
 			e.appendLogLocked("info", fmt.Sprintf("Updated gateway %q (%s)", updated.Name, updated.Endpoint))
-			break
-		}
+			if !sameGatewayTransport(oldGW, updated) {
+				delete(e.gwStatus, id)
+			}
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return model.GatewayConfig{}, err
 	}
-	if !found {
-		e.mu.Unlock()
-		return model.GatewayConfig{}, fmt.Errorf("gateway %q not found", id)
-	}
-	if !sameGatewayTransport(oldGW, updated) {
-		delete(e.gwStatus, id)
-	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err = e.persistConfig(cfgCopy)
 	e.notify()
-	return updated, err
+	return updated, nil
 }
 
 func (e *Engine) DeleteGateway(gatewayID string) error {
-	e.mu.Lock()
-	filtered := make([]model.GatewayConfig, 0, len(e.cfg.Gateways))
-	for _, g := range e.cfg.Gateways {
-		if g.ID != gatewayID {
-			filtered = append(filtered, g)
-		}
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			filtered := make([]model.GatewayConfig, 0, len(next.Gateways))
+			for _, g := range next.Gateways {
+				if g.ID != gatewayID {
+					filtered = append(filtered, g)
+				}
+			}
+			next.Gateways = filtered
+			return true, nil
+		},
+		func() {
+			delete(e.gwStatus, gatewayID)
+			e.appendLogLocked("info", fmt.Sprintf("Removed gateway %s", gatewayID))
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return err
 	}
-	e.cfg.Gateways = filtered
-	delete(e.gwStatus, gatewayID)
-	e.appendLogLocked("info", fmt.Sprintf("Removed gateway %s", gatewayID))
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 func (e *Engine) ReconnectGateway(gatewayID string) bool {
@@ -427,85 +441,120 @@ func (e *Engine) UpsertGroup(id, name, gatewayID string) (model.GroupConfig, err
 	if name == "" {
 		return model.GroupConfig{}, errors.New("group name cannot be empty")
 	}
-	e.mu.Lock()
 	var out model.GroupConfig
-	updated := false
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID == id && id != "" {
-			e.cfg.Groups[i].Name = name
-			e.cfg.Groups[i].GatewayID = gatewayID
-			out = e.cfg.Groups[i]
-			updated = true
-			break
-		}
+	var updated bool
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			out = model.GroupConfig{}
+			updated = false
+			for i := range next.Groups {
+				if next.Groups[i].ID == id && id != "" {
+					next.Groups[i].Name = name
+					next.Groups[i].GatewayID = gatewayID
+					out = next.Groups[i]
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				out = model.GroupConfig{
+					ID:        newID("grp"),
+					Name:      name,
+					GatewayID: gatewayID,
+					Enabled:   true,
+					Rules:     []model.RuleConfig{},
+				}
+				next.Groups = append([]model.GroupConfig{out}, next.Groups...)
+			}
+			return true, nil
+		},
+		func() {
+			if !updated {
+				e.appendLogLocked("ok", fmt.Sprintf("Created group %q", out.Name))
+			} else {
+				e.appendLogLocked("info", fmt.Sprintf("Updated group %q", out.Name))
+			}
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return model.GroupConfig{}, err
 	}
-	if !updated {
-		out = model.GroupConfig{
-			ID:        newID("grp"),
-			Name:      name,
-			GatewayID: gatewayID,
-			Enabled:   true,
-			Rules:     []model.RuleConfig{},
-		}
-		e.cfg.Groups = append([]model.GroupConfig{out}, e.cfg.Groups...)
-		e.appendLogLocked("ok", fmt.Sprintf("Created group %q", out.Name))
-	} else {
-		e.appendLogLocked("info", fmt.Sprintf("Updated group %q", out.Name))
-	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return out, err
+	return out, nil
 }
 
 func (e *Engine) DeleteGroup(groupID string) error {
-	e.mu.Lock()
-	filtered := make([]model.GroupConfig, 0, len(e.cfg.Groups))
-	for _, g := range e.cfg.Groups {
-		if g.ID == groupID {
-			for _, r := range g.Rules {
-				delete(e.ruleProbes, r.ID)
+	var removedRuleIDs []string
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			removedRuleIDs = nil
+			filtered := make([]model.GroupConfig, 0, len(next.Groups))
+			for _, g := range next.Groups {
+				if g.ID == groupID {
+					for _, r := range g.Rules {
+						removedRuleIDs = append(removedRuleIDs, r.ID)
+					}
+					continue
+				}
+				filtered = append(filtered, g)
 			}
-			continue
-		}
-		filtered = append(filtered, g)
+			next.Groups = filtered
+			return true, nil
+		},
+		func() {
+			for _, rid := range removedRuleIDs {
+				delete(e.ruleProbes, rid)
+			}
+			e.appendLogLocked("info", fmt.Sprintf("Deleted group %s", groupID))
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return err
 	}
-	e.cfg.Groups = filtered
-	e.appendLogLocked("info", fmt.Sprintf("Deleted group %s", groupID))
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 // SetGroupEnabled explicitly sets a group's enabled state; enabling a group while
 // globally paused cleanly resumes operation instead of inadvertently toggling it off.
 func (e *Engine) SetGroupEnabled(groupID string, enabled bool) error {
-	e.mu.Lock()
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID == groupID {
-			e.cfg.Groups[i].Enabled = enabled
-			if enabled && e.pausedAll {
-				e.pausedAll = false
+	var found bool
+	var groupName string
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			found = false
+			groupName = ""
+			for i := range next.Groups {
+				if next.Groups[i].ID == groupID {
+					next.Groups[i].Enabled = enabled
+					groupName = next.Groups[i].Name
+					found = true
+					break
+				}
 			}
-			stateWord := "disabled"
-			if enabled {
-				stateWord = "enabled"
+			return true, nil
+		},
+		func() {
+			if found {
+				if enabled && e.pausedAll {
+					e.pausedAll = false
+				}
+				stateWord := "disabled"
+				if enabled {
+					stateWord = "enabled"
+				}
+				e.appendLogLocked("info", fmt.Sprintf("Group %q %s", groupName, stateWord))
 			}
-			e.appendLogLocked("info", fmt.Sprintf("Group %q %s", e.cfg.Groups[i].Name, stateWord))
-			break
-		}
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return err
 	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 func (e *Engine) AddRule(groupID string, rule model.RuleConfig) (model.RuleConfig, error) {
@@ -521,31 +570,30 @@ func (e *Engine) AddRule(groupID string, rule model.RuleConfig) (model.RuleConfi
 	rule.Proto = rule.NormalizedProto()
 	rule.Enabled = true
 
-	e.mu.Lock()
-	if err := e.checkPortConflictLocked(rule); err != nil {
-		e.mu.Unlock()
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			if err := checkPortConflict(next, rule); err != nil {
+				return false, err
+			}
+			for i := range next.Groups {
+				if next.Groups[i].ID == groupID {
+					next.Groups[i].Rules = append(next.Groups[i].Rules, rule)
+					return true, nil
+				}
+			}
+			return false, fmt.Errorf("group %q not found", groupID)
+		},
+		func() {
+			e.appendLogLocked("ok", fmt.Sprintf("Added %s %s -> %s", rule.Proto, rule.ListenAddr(), rule.RemoteAddr))
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
 		return model.RuleConfig{}, err
 	}
-	found := false
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID == groupID {
-			e.cfg.Groups[i].Rules = append(e.cfg.Groups[i].Rules, rule)
-			found = true
-			e.appendLogLocked("ok", fmt.Sprintf("Added %s %s -> %s", rule.Proto, rule.ListenAddr(), rule.RemoteAddr))
-			break
-		}
-	}
-	if !found {
-		e.mu.Unlock()
-		return model.RuleConfig{}, fmt.Errorf("group %q not found", groupID)
-	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
 	go e.ProbeGroup(groupID)
-	return rule, err
+	return rule, nil
 }
 
 func (e *Engine) UpdateRule(groupID string, rule model.RuleConfig) (model.RuleConfig, error) {
@@ -557,43 +605,45 @@ func (e *Engine) UpdateRule(groupID string, rule model.RuleConfig) (model.RuleCo
 	}
 	rule.Proto = rule.NormalizedProto()
 
-	e.mu.Lock()
-	if err := e.checkPortConflictLocked(rule); err != nil {
-		e.mu.Unlock()
+	var updatedRule model.RuleConfig
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			if err := checkPortConflict(next, rule); err != nil {
+				return false, err
+			}
+			for i := range next.Groups {
+				if next.Groups[i].ID != groupID {
+					continue
+				}
+				for j := range next.Groups[i].Rules {
+					if next.Groups[i].Rules[j].ID == rule.ID {
+						cand := rule
+						cand.Enabled = next.Groups[i].Rules[j].Enabled
+						next.Groups[i].Rules[j] = cand
+						updatedRule = cand
+						return true, nil
+					}
+				}
+			}
+			return false, fmt.Errorf("rule %q not found", rule.ID)
+		},
+		func() {
+			e.appendLogLocked("info", fmt.Sprintf("Updated %s %s -> %s", updatedRule.Proto, updatedRule.ListenAddr(), updatedRule.RemoteAddr))
+			delete(e.ruleProbes, updatedRule.ID)
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
 		return model.RuleConfig{}, err
 	}
-	found := false
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID != groupID {
-			continue
-		}
-		for j := range e.cfg.Groups[i].Rules {
-			if e.cfg.Groups[i].Rules[j].ID == rule.ID {
-				rule.Enabled = e.cfg.Groups[i].Rules[j].Enabled
-				e.cfg.Groups[i].Rules[j] = rule
-				found = true
-				e.appendLogLocked("info", fmt.Sprintf("Updated %s %s -> %s", rule.Proto, rule.ListenAddr(), rule.RemoteAddr))
-				break
-			}
-		}
-	}
-	if !found {
-		e.mu.Unlock()
-		return model.RuleConfig{}, fmt.Errorf("rule %q not found", rule.ID)
-	}
-	delete(e.ruleProbes, rule.ID)
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
 	go e.ProbeGroup(groupID)
-	return rule, err
+	return updatedRule, nil
 }
 
-func (e *Engine) checkPortConflictLocked(candidate model.RuleConfig) error {
+func checkPortConflict(cfg *model.AppConfig, candidate model.RuleConfig) error {
 	candProto := candidate.NormalizedProto()
-	for _, g := range e.cfg.Groups {
+	for _, g := range cfg.Groups {
 		for _, existing := range g.Rules {
 			if existing.ID == candidate.ID {
 				continue
@@ -611,47 +661,59 @@ func (e *Engine) checkPortConflictLocked(candidate model.RuleConfig) error {
 }
 
 func (e *Engine) ToggleRule(groupID, ruleID string) error {
-	e.mu.Lock()
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID != groupID {
-			continue
-		}
-		for j := range e.cfg.Groups[i].Rules {
-			if e.cfg.Groups[i].Rules[j].ID == ruleID {
-				e.cfg.Groups[i].Rules[j].Enabled = !e.cfg.Groups[i].Rules[j].Enabled
-				break
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			for i := range next.Groups {
+				if next.Groups[i].ID != groupID {
+					continue
+				}
+				for j := range next.Groups[i].Rules {
+					if next.Groups[i].Rules[j].ID == ruleID {
+						next.Groups[i].Rules[j].Enabled = !next.Groups[i].Rules[j].Enabled
+						break
+					}
+				}
 			}
-		}
+			return true, nil
+		},
+		func() {
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return err
 	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 func (e *Engine) DeleteRule(groupID, ruleID string) error {
-	e.mu.Lock()
-	for i := range e.cfg.Groups {
-		if e.cfg.Groups[i].ID != groupID {
-			continue
-		}
-		rules := make([]model.RuleConfig, 0, len(e.cfg.Groups[i].Rules))
-		for _, r := range e.cfg.Groups[i].Rules {
-			if r.ID != ruleID {
-				rules = append(rules, r)
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			for i := range next.Groups {
+				if next.Groups[i].ID != groupID {
+					continue
+				}
+				rules := make([]model.RuleConfig, 0, len(next.Groups[i].Rules))
+				for _, r := range next.Groups[i].Rules {
+					if r.ID != ruleID {
+						rules = append(rules, r)
+					}
+				}
+				next.Groups[i].Rules = rules
 			}
-		}
-		e.cfg.Groups[i].Rules = rules
+			return true, nil
+		},
+		func() {
+			delete(e.ruleProbes, ruleID)
+			e.reconcileLocked()
+		},
+	)
+	if err != nil {
+		return err
 	}
-	delete(e.ruleProbes, ruleID)
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 func (e *Engine) SetPausedAll(paused bool) {
@@ -671,33 +733,43 @@ func (e *Engine) SetLanguage(lang string) error {
 	if lang != "en" {
 		lang = "zh"
 	}
-	e.mu.Lock()
-	e.cfg.Settings.Language = lang
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
+	_, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			next.Settings.Language = lang
+			return true, nil
+		},
+		nil,
+	)
+	if err != nil {
+		return err
+	}
 	e.notify()
-	return err
+	return nil
 }
 
 func (e *Engine) SetAllowLAN(allow bool) error {
-	e.mu.Lock()
-	if e.cfg.Settings.AllowLAN == allow {
-		e.mu.Unlock()
-		return nil
+	changed, err := e.mutateAndPersist(
+		func(next *model.AppConfig) (bool, error) {
+			if next.Settings.AllowLAN == allow {
+				return false, nil
+			}
+			next.Settings.AllowLAN = allow
+			return true, nil
+		},
+		func() {
+			if allow {
+				e.appendLogLocked("info", "Allow LAN enabled (dual-stack IPv4/IPv6)")
+			} else {
+				e.appendLogLocked("info", "Allow LAN disabled (localhost 127.0.0.1 / ::1)")
+			}
+			e.reconcileLocked()
+		},
+	)
+	if err != nil || !changed {
+		return err
 	}
-	e.cfg.Settings.AllowLAN = allow
-	if allow {
-		e.appendLogLocked("info", "Allow LAN enabled (dual-stack IPv4/IPv6)")
-	} else {
-		e.appendLogLocked("info", "Allow LAN disabled (localhost 127.0.0.1 / ::1)")
-	}
-	e.reconcileLocked()
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 // UpdateAdvancedSettings validates, persists, and hot-applies client-side connection tuning parameters.
@@ -705,38 +777,51 @@ func (e *Engine) UpdateAdvancedSettings(next model.Settings) error {
 	if err := next.ValidateAdvanced(); err != nil {
 		return err
 	}
-	e.mu.Lock()
-	old := e.cfg.Settings
-	next.Language = old.Language
-	next.AllowLAN = old.AllowLAN
-	if old == next {
-		e.mu.Unlock()
-		return nil
+	var (
+		applied           model.Settings
+		keepAliveChanged  bool
+		probeChanged      bool
+		udpIdleChanged    bool
+		reconnectSessions []*GatewaySession
+	)
+	changed, err := e.mutateAndPersist(
+		func(nextCfg *model.AppConfig) (bool, error) {
+			old := nextCfg.Settings
+			cand := next
+			cand.Language = old.Language
+			cand.AllowLAN = old.AllowLAN
+			if old == cand {
+				return false, nil
+			}
+			applied = cand
+			keepAliveChanged = old.KeepAliveSec != cand.KeepAliveSec
+			probeChanged = old.ProbeIntervalSec != cand.ProbeIntervalSec
+			udpIdleChanged = old.UDPIdleTimeoutSec != cand.UDPIdleTimeoutSec
+			nextCfg.Settings = cand
+			return true, nil
+		},
+		func() {
+			opts := sessionTimingFromSettings(applied)
+			reconnectSessions = nil
+			for _, sess := range e.sessions {
+				sess.UpdateTimingOptions(opts)
+				if keepAliveChanged {
+					reconnectSessions = append(reconnectSessions, sess)
+				}
+			}
+			e.appendLogLocked("info", fmt.Sprintf(
+				"Updated advanced settings (handshake=%ds, keepalive=%ds, max-backoff=%ds, grace=%ds, dial=%ds, probe=%ds, udp-idle=%ds)",
+				applied.HandshakeTimeoutSec, applied.KeepAliveSec, applied.MaxBackoffSec, applied.ReconnectGraceSec,
+				applied.DialTimeoutSec, applied.ProbeIntervalSec, applied.UDPIdleTimeoutSec,
+			))
+			if udpIdleChanged {
+				e.reconcileLocked()
+			}
+		},
+	)
+	if err != nil || !changed {
+		return err
 	}
-
-	keepAliveChanged := old.KeepAliveSec != next.KeepAliveSec
-	probeChanged := old.ProbeIntervalSec != next.ProbeIntervalSec
-	udpIdleChanged := old.UDPIdleTimeoutSec != next.UDPIdleTimeoutSec
-
-	e.cfg.Settings = next
-	opts := sessionTimingFromSettings(next)
-	var reconnectSessions []*GatewaySession
-	for _, sess := range e.sessions {
-		sess.UpdateTimingOptions(opts)
-		if keepAliveChanged {
-			reconnectSessions = append(reconnectSessions, sess)
-		}
-	}
-	e.appendLogLocked("info", fmt.Sprintf(
-		"Updated advanced settings (handshake=%ds, keepalive=%ds, max-backoff=%ds, grace=%ds, dial=%ds, probe=%ds, udp-idle=%ds)",
-		next.HandshakeTimeoutSec, next.KeepAliveSec, next.MaxBackoffSec, next.ReconnectGraceSec,
-		next.DialTimeoutSec, next.ProbeIntervalSec, next.UDPIdleTimeoutSec,
-	))
-	if udpIdleChanged {
-		e.reconcileLocked()
-	}
-	cfgCopy := e.cfg.Clone()
-	e.mu.Unlock()
 
 	for _, sess := range reconnectSessions {
 		sess.TriggerReconnect("keepalive setting updated")
@@ -747,9 +832,8 @@ func (e *Engine) UpdateAdvancedSettings(next model.Settings) error {
 		default:
 		}
 	}
-	err := e.persistConfig(cfgCopy)
 	e.notify()
-	return err
+	return nil
 }
 
 func sessionTimingFromSettings(s model.Settings) SessionOptions {
@@ -885,13 +969,40 @@ func (e *Engine) probeLoop() {
 	}
 }
 
-func (e *Engine) persistConfig(cfg model.AppConfig) error {
-	if e.persister == nil {
-		return nil
-	}
+// mutateAndPersist serializes config mutations under e.saveMu (strict lock order
+// e.saveMu -> e.mu), prepares nextCfg on a clone under e.mu, persists nextCfg to disk
+// outside e.mu, and only commits e.cfg = nextCfg + commit() if Save succeeds.
+func (e *Engine) mutateAndPersist(
+	prepare func(next *model.AppConfig) (changed bool, err error),
+	commit func(),
+) (bool, error) {
 	e.saveMu.Lock()
-	defer e.saveMu.Unlock()
-	return e.persister.Save(cfg)
+
+	e.mu.Lock()
+	nextCfg := e.cfg.Clone()
+	changed, err := prepare(&nextCfg)
+	e.mu.Unlock()
+	if err != nil || !changed {
+		e.saveMu.Unlock()
+		return false, err
+	}
+
+	if e.persister != nil {
+		if err := e.persister.Save(nextCfg); err != nil {
+			e.saveMu.Unlock()
+			return false, err
+		}
+	}
+
+	e.mu.Lock()
+	e.cfg = nextCfg
+	if commit != nil {
+		commit()
+	}
+	e.mu.Unlock()
+
+	e.saveMu.Unlock()
+	return true, nil
 }
 
 func sameGatewayTransport(a, b model.GatewayConfig) bool {
@@ -905,6 +1016,9 @@ func sameGatewayTransport(a, b model.GatewayConfig) bool {
 
 // reconcileLocked aligns running GatewaySessions and local TCP/UDP listeners with cfg & gateway reachability.
 func (e *Engine) reconcileLocked() {
+	if e.ctx.Err() != nil {
+		return
+	}
 	// 1. Determine which gateways are needed by at least one enabled group.
 	neededGWs := map[string]model.GatewayConfig{}
 	gwByID := map[string]model.GatewayConfig{}
@@ -929,7 +1043,11 @@ func (e *Engine) reconcileLocked() {
 		if !needed || !sameGatewayTransport(sess.cfg, cfg) {
 			go sess.Close()
 			delete(e.sessions, id)
-			e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayStandby}
+			if _, exists := gwByID[id]; exists {
+				e.gwStatus[id] = model.GatewayStatus{ID: id, State: model.GatewayStandby}
+			} else {
+				delete(e.gwStatus, id)
+			}
 		} else if sess.displayName() != cfg.Name {
 			sess.SetDisplayName(cfg.Name)
 		}
@@ -945,8 +1063,8 @@ func (e *Engine) reconcileLocked() {
 		var sess *GatewaySession
 		var err error
 		opts := timing
-		opts.OnStateChange = func(st model.GatewayStatus) {
-			go e.onGatewayStateChange(gwID, sess, st)
+		opts.OnStateChange = func(_ model.GatewayStatus) {
+			go e.onGatewayStateChange(gwID, sess)
 		}
 		opts.OnLog = func(level, msg string) {
 			go func() {
@@ -1115,13 +1233,16 @@ func (e *Engine) reconcileLocked() {
 	}
 }
 
-func (e *Engine) onGatewayStateChange(gwID string, sess *GatewaySession, st model.GatewayStatus) {
+func (e *Engine) onGatewayStateChange(gwID string, sess *GatewaySession) {
 	e.mu.Lock()
 	// Ignore delayed state transitions emitted by a replaced/stopped GatewaySession.
 	if e.sessions[gwID] != sess {
 		e.mu.Unlock()
 		return
 	}
+	// Read the authoritative latest state under e.mu (matching Snapshot's e.mu -> sess.mu
+	// lock order) so unordered async callbacks cannot clobber GatewayConnected with a stale state.
+	st := sess.Status()
 	prev := e.gwStatus[gwID].State
 	e.gwStatus[gwID] = st
 	e.reconcileLocked()
@@ -1248,6 +1369,22 @@ func startDualUDPListeners(addrs []string, remoteAddr string, session *GatewaySe
 func isHardBindError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		if runtime.GOOS == "windows" {
+			const (
+				wsaeAddrInUse syscall.Errno = 10048 // WSAEADDRINUSE
+				wsaeAcces     syscall.Errno = 10013 // WSAEACCES
+			)
+			if errno == wsaeAddrInUse || errno == wsaeAcces {
+				return true
+			}
+		} else {
+			if errno == syscall.EADDRINUSE || errno == syscall.EACCES || errno == syscall.EPERM {
+				return true
+			}
+		}
 	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "address already in use") ||

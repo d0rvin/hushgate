@@ -363,8 +363,33 @@ func TestSilentBlackholeFirewallDropRecovery(t *testing.T) {
 // TestLongLivedUDPSparseKeepalive verifies a long-lived UDP client sending sparse packets
 // keeps its exact server-side NAT source port continuously renewed without premature eviction.
 func TestLongLivedUDPSparseKeepalive(t *testing.T) {
-	_, id, srvAddr := startTestServer(t, "")
-	sess := startConnectedGateway(t, srvAddr, id)
+	id, err := noise.Generate()
+	if err != nil {
+		t.Fatalf("noise.Generate: %v", err)
+	}
+	udpOpts := tunnel.UDPOptions{
+		MaxSessions: 32,
+		IdleTimeout: 1500 * time.Millisecond,
+		SweepPeriod: 300 * time.Millisecond,
+	}
+	srv := tunnel.NewServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Path:       "/ws",
+		Token:      id.Token,
+		NoiseKey:   id.PrivateKey,
+		KeepAlive:  2 * time.Second,
+		UDPOptions: udpOpts,
+	})
+	srvBound, err := srv.Start()
+	if err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	sess := startConnectedGateway(t, srvBound.String(), id)
 
 	remoteUDP, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	defer func() { _ = remoteUDP.Close() }()
@@ -380,12 +405,9 @@ func TestLongLivedUDPSparseKeepalive(t *testing.T) {
 		}
 	}()
 
-	// IdleTimeout=1.5s, client sends every 600ms across 4.2s (> 2.5x IdleTimeout!) -> MUST stay same NAT port!
-	udpLn, err := tunnel.StartUDPListener("127.0.0.1:0", remoteUDP.LocalAddr().String(), sess, tunnel.UDPOptions{
-		MaxSessions: 32,
-		IdleTimeout: 1500 * time.Millisecond,
-		SweepPeriod: 300 * time.Millisecond,
-	})
+	// IdleTimeout=1.5s on BOTH client and server; client sends every 600ms across 3.6s
+	// (> 2.4x IdleTimeout!) -> MUST keep the exact same server-side NAT port!
+	udpLn, err := tunnel.StartUDPListener("127.0.0.1:0", remoteUDP.LocalAddr().String(), sess, udpOpts)
 	if err != nil {
 		t.Fatalf("StartUDPListener: %v", err)
 	}

@@ -57,6 +57,11 @@ func (o SessionOptions) withDefaults() SessionOptions {
 	return o
 }
 
+type reconnectReq struct {
+	target *yamux.Session // non-nil: only tear down if current session matches target
+	reason string
+}
+
 // GatewaySession maintains one resilient WS/WSS + Noise + Yamux multiplexed session to a single gateway.
 type GatewaySession struct {
 	cfg  model.GatewayConfig
@@ -73,9 +78,10 @@ type GatewaySession struct {
 	status     model.GatewayStatus
 	everUp     bool
 
-	// TriggerReconnect / display name update helpers.
+	// TriggerReconnect / ProbeOrReconnect / display name update helpers.
 	displayNameVal string
-	triggerCh      chan string
+	reconnectCh    chan reconnectReq
+	wakeBackoffCh  chan string
 	started        atomic.Bool
 	probing        atomic.Bool
 }
@@ -101,7 +107,8 @@ func NewGatewaySession(cfg model.GatewayConfig, opts SessionOptions) (*GatewaySe
 			ID:    cfg.ID,
 			State: model.GatewayStandby,
 		},
-		triggerCh: make(chan string, 4),
+		reconnectCh:   make(chan reconnectReq, 4),
+		wakeBackoffCh: make(chan string, 4),
 	}, nil
 }
 
@@ -173,9 +180,27 @@ func (g *GatewaySession) Close() {
 // TriggerReconnect immediately tears down any stale connection, resets backoff to 0,
 // and triggers an immediate reconnect attempt (used for explicit manual reconnect).
 func (g *GatewaySession) TriggerReconnect(reason string) {
-	g.closeActiveConn()
+	if g.ctx.Err() != nil {
+		return
+	}
+	g.mu.RLock()
+	sess := g.session
+	cancelConn := g.cancelConn
+	g.mu.RUnlock()
+
+	if sess != nil {
+		select {
+		case g.reconnectCh <- reconnectReq{target: sess, reason: reason}:
+		default:
+		}
+		if cancelConn != nil {
+			cancelConn()
+		}
+		_ = sess.Close()
+		return
+	}
 	select {
-	case g.triggerCh <- reason:
+	case g.wakeBackoffCh <- reason:
 	default:
 	}
 }
@@ -187,6 +212,9 @@ func (g *GatewaySession) TriggerReconnect(reason string) {
 // the stale connection is torn down and an immediate reconnect is triggered.
 // Returns true if a reconnect/wake-up was triggered.
 func (g *GatewaySession) ProbeOrReconnect(reason string, probeTimeout time.Duration) bool {
+	if g.ctx.Err() != nil {
+		return false
+	}
 	if probeTimeout <= 0 {
 		probeTimeout = 2 * time.Second
 	}
@@ -198,7 +226,7 @@ func (g *GatewaySession) ProbeOrReconnect(reason string, probeTimeout time.Durat
 
 	if sess == nil || sess.IsClosed() {
 		select {
-		case g.triggerCh <- reason:
+		case g.wakeBackoffCh <- reason:
 		default:
 		}
 		return true
@@ -241,16 +269,18 @@ func (g *GatewaySession) ProbeOrReconnect(reason string, probeTimeout time.Durat
 		return false
 	}
 
+	// Tag the reconnect request with sess BEFORE closing so runLoop never confuses it
+	// for a freshly connected successor session.
+	select {
+	case g.reconnectCh <- reconnectReq{target: sess, reason: reason}:
+	default:
+	}
 	// Cancel the underlying WebSocket context first so dead sockets don't block on a
 	// 5-second WebSocket close handshake inside sess.Close().
 	if cancelConn != nil {
 		cancelConn()
 	}
 	_ = sess.Close()
-	select {
-	case g.triggerCh <- reason:
-	default:
-	}
 	return true
 }
 
@@ -267,9 +297,22 @@ func (g *GatewaySession) Status() model.GatewayStatus {
 
 // WaitSession returns an active Yamux session, waiting up to grace during transient reconnects.
 func (g *GatewaySession) WaitSession(ctx context.Context, grace time.Duration) (*yamux.Session, error) {
-	if grace <= 0 {
-		grace = g.opts.ReconnectGrace
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if g.ctx.Err() != nil {
+		return nil, errors.New("gateway closed")
+	}
+	if grace <= 0 {
+		grace = g.timingOpts().ReconnectGrace
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		g.mu.RLock()
 		sess := g.session
@@ -283,19 +326,37 @@ func (g *GatewaySession) WaitSession(ctx context.Context, grace time.Duration) (
 		if st == model.GatewayStandby && !g.started.Load() {
 			return nil, errors.New("gateway not started")
 		}
+		if timer == nil {
+			timer = time.NewTimer(grace)
+		}
 
-		timer := time.NewTimer(grace)
+		// When a dead session is still attached pending detachSession(), readyCh is
+		// already closed; wait briefly instead of busy-spinning on the closed channel.
+		if sess != nil {
+			retry := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				retry.Stop()
+				return nil, ctx.Err()
+			case <-g.ctx.Done():
+				retry.Stop()
+				return nil, errors.New("gateway closed")
+			case <-timer.C:
+				retry.Stop()
+				return nil, errors.New("gateway reconnect timeout")
+			case <-retry.C:
+				continue
+			}
+		}
+
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return nil, ctx.Err()
 		case <-g.ctx.Done():
-			timer.Stop()
 			return nil, errors.New("gateway closed")
 		case <-timer.C:
 			return nil, errors.New("gateway reconnect timeout")
 		case <-ch:
-			timer.Stop()
 			// Loop to re-check session.
 		}
 	}
@@ -312,9 +373,15 @@ func (g *GatewaySession) OpenUDP(ctx context.Context, target string) (*yamux.Str
 }
 
 func (g *GatewaySession) openCommandStream(ctx context.Context, cmd byte, target string) (*yamux.Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	opts := g.timingOpts()
 	sess, err := g.WaitSession(ctx, opts.ReconnectGrace)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	stream, err := sess.OpenStream()
@@ -322,12 +389,18 @@ func (g *GatewaySession) openCommandStream(ctx context.Context, cmd byte, target
 		return nil, err
 	}
 
+	// Set the timeout deadline BEFORE registering context.AfterFunc so an immediate
+	// cancellation callback can never be overwritten by the longer dial deadline.
+	_ = stream.SetDeadline(time.Now().Add(opts.DialTimeout))
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now())
 	})
 	defer stopCancel()
 
-	_ = stream.SetDeadline(time.Now().Add(opts.DialTimeout))
+	if err := ctx.Err(); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
 	if err := protocol.WriteRequest(stream, cmd, target); err != nil {
 		_ = stream.Close()
 		return nil, err
@@ -356,8 +429,14 @@ func (g *GatewaySession) openCommandStream(ctx context.Context, cmd byte, target
 
 // ProbeTarget runs an end-to-end probe on the server (TCP connect or UDP resolve/ACL check).
 func (g *GatewaySession) ProbeTarget(ctx context.Context, proto model.Protocol, target string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	sess, err := g.WaitSession(ctx, 2*time.Second)
 	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	stream, err := sess.OpenStream()
@@ -372,16 +451,22 @@ func (g *GatewaySession) ProbeTarget(ctx context.Context, proto model.Protocol, 
 	}
 
 	start := time.Now()
+	_ = stream.SetDeadline(time.Now().Add(4 * time.Second))
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now())
 	})
 	defer stopCancel()
 
-	_ = stream.SetDeadline(time.Now().Add(4 * time.Second))
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if err := protocol.WriteRequest(stream, cmd, target); err != nil {
 		return 0, err
 	}
 	status, extra, err := protocol.ReadResponse(stream)
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -410,8 +495,9 @@ func (g *GatewaySession) runLoop() {
 			return
 		}
 
-		// Drain any coalesced triggers before dialing.
-		drainTriggers(g.triggerCh)
+		// Drain any coalesced wake-ups and stale reconnect requests before dialing.
+		drainWakeBackoff(g.wakeBackoffCh)
+		drainReconnectReqs(g.reconnectCh)
 
 		g.mu.RLock()
 		wasUp := g.everUp
@@ -442,7 +528,7 @@ func (g *GatewaySession) runLoop() {
 			case <-g.ctx.Done():
 				timer.Stop()
 				return
-			case reason := <-g.triggerCh:
+			case reason := <-g.wakeBackoffCh:
 				timer.Stop()
 				backoff = g.opts.MinBackoff
 				g.log("info", fmt.Sprintf("Gateway %q immediate probe triggered (%s)", g.displayName(), reason))
@@ -457,17 +543,29 @@ func (g *GatewaySession) runLoop() {
 		g.setState(model.GatewayConnected, rttMs, "")
 		g.log("ok", fmt.Sprintf("Connected to %q (%dms)", g.displayName(), rttMs))
 
-		// Block until session dies, context cancels, or an external wake/network trigger arrives.
-		select {
-		case <-g.ctx.Done():
-			g.detachSession()
-			return
-		case reason := <-g.triggerCh:
-			g.log("warn", fmt.Sprintf("Reconnecting to %q (%s)", g.displayName(), reason))
-			g.detachSession()
-		case <-sess.CloseChan():
-			g.log("warn", fmt.Sprintf("Connection to %q interrupted, reconnecting...", g.displayName()))
-			g.detachSession()
+		// Block until session dies, context cancels, or a reconnect targeting this exact session arrives.
+	connectedWait:
+		for {
+			select {
+			case <-g.ctx.Done():
+				g.detachSession()
+				return
+			case req := <-g.reconnectCh:
+				if req.target != nil && req.target != sess {
+					continue
+				}
+				g.log("warn", fmt.Sprintf("Reconnecting to %q (%s)", g.displayName(), req.reason))
+				g.detachSession()
+				break connectedWait
+			case <-sess.CloseChan():
+				if reason := drainMatchingReconnect(g.reconnectCh, sess); reason != "" {
+					g.log("warn", fmt.Sprintf("Reconnecting to %q (%s)", g.displayName(), reason))
+				} else {
+					g.log("warn", fmt.Sprintf("Connection to %q interrupted, reconnecting...", g.displayName()))
+				}
+				g.detachSession()
+				break connectedWait
+			}
 		}
 	}
 }
@@ -567,9 +665,10 @@ func (g *GatewaySession) dialOnce() (*yamux.Session, context.CancelFunc, int, er
 	ymCfg.KeepAliveInterval = opts.KeepAlive
 	ymCfg.ConnectionWriteTimeout = yamuxWriteTimeout(opts.KeepAlive)
 	ymCfg.MaxStreamWindowSize = 2 * 1024 * 1024
-	// Disable Yamux's unconditional half-close timer so long-running TCP half-closed
-	// transfers (>5m in the remaining open direction) are never forcibly RST-killed.
-	ymCfg.StreamCloseTimeout = 0
+	// Keep a finite half-close timeout (matching yamux's 5m default) so aborted or
+	// force-closed streams are RST-reaped rather than permanently leaking stream
+	// windows, map entries, and peer goroutines/FDs (yamux v0.1.2 lacks Stream.Reset).
+	ymCfg.StreamCloseTimeout = 5 * time.Minute
 	ymCfg.LogOutput = io.Discard
 
 	sess, err := yamux.Client(secureConn, ymCfg)
@@ -676,12 +775,35 @@ func (g *GatewaySession) log(level, msg string) {
 	}
 }
 
-func drainTriggers(ch chan string) {
+func drainWakeBackoff(ch chan string) {
 	for {
 		select {
 		case <-ch:
 		default:
 			return
+		}
+	}
+}
+
+func drainReconnectReqs(ch chan reconnectReq) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func drainMatchingReconnect(ch chan reconnectReq, target *yamux.Session) string {
+	for {
+		select {
+		case req := <-ch:
+			if req.target == nil || req.target == target {
+				return req.reason
+			}
+		default:
+			return ""
 		}
 	}
 }

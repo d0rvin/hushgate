@@ -289,16 +289,22 @@ func (l *UDPListener) rememberPeer(addr netip.AddrPort) (uint32, *ConnHandle) {
 		lookupPort = uint16(m.LocalPort)
 		handle = l.tracker.Track(m)
 		needProcLookup = unmapped.Addr().IsLoopback()
-		peerIDCopy := id
-		handle.SetCloser(func() {
-			l.evictPeerByID(peerIDCopy)
-		})
 	}
 	p := &localUDPPeer{id: id, addr: addr, handle: handle}
 	p.lastActive.Store(now)
 	l.addrToID[addr] = id
 	l.idToPeer[id] = p
 	l.peerMu.Unlock()
+
+	// Register closer outside l.peerMu after the peer is inserted into the maps so a
+	// concurrent ForceClose (which invokes closer synchronously inside SetCloser)
+	// cannot self-deadlock on l.peerMu and properly evicts the new peer.
+	if handle != nil {
+		peerIDCopy := id
+		handle.SetCloser(func() {
+			l.evictPeerByID(peerIDCopy)
+		})
+	}
 
 	if needProcLookup && handle != nil {
 		if procLookupAsync {
