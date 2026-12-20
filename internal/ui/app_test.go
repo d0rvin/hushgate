@@ -572,3 +572,82 @@ func TestSettingsDividerThicknessConsistentAcrossLanguagesAndScales(t *testing.T
 		}
 	}
 }
+
+func TestAdvancedSettingsExpandCollapseAnimation(t *testing.T) {
+	eng := tunnel.NewEngine(model.DefaultConfig(), nil)
+	app := NewApp(eng)
+	app.snap = eng.Snapshot()
+	app.snap.Config.Settings.Language = "zh"
+	app.activeTab = "settings"
+	app.advSettingsOpen = false
+
+	tt := mdui.NewTester(app.viewMainWindow, mainWindowWidth, mainWindowHeight+360)
+	tt.Frame()
+
+	if tt.HasText(app.tr("settings.adv_handshake")) {
+		t.Fatalf("expected advanced settings fields hidden while collapsed")
+	}
+	closedVerRect, ok := tt.Find(app.tr("settings.version"))
+	if !ok {
+		t.Fatalf("expected version label visible while collapsed")
+	}
+
+	if err := tt.Click(app.tr("settings.adv_title")); err != nil {
+		t.Fatalf("click advanced settings header: %v", err)
+	}
+	if !app.advSettingsOpen {
+		t.Fatalf("expected advSettingsOpen=true after clicking header")
+	}
+
+	// Mid-expand: panel is partially open and pushes the Version card smoothly downward.
+	tt.Advance(60 * time.Millisecond)
+	if !tt.HasText(app.tr("settings.adv_handshake")) {
+		t.Fatalf("expected advanced settings content rendered during expand animation")
+	}
+	midOpenVerRect, ok := tt.Find(app.tr("settings.version"))
+	if !ok {
+		t.Fatalf("expected version label visible mid-expand")
+	}
+
+	// Fully expanded after animation completes.
+	tt.Advance(250 * time.Millisecond)
+	fullOpenVerRect, ok := tt.Find(app.tr("settings.version"))
+	if !ok {
+		t.Fatalf("expected version label visible after expand")
+	}
+	if !(closedVerRect.Y < midOpenVerRect.Y && midOpenVerRect.Y < fullOpenVerRect.Y) {
+		t.Fatalf("expected smooth animated expansion (closedY=%.1f < midY=%.1f < openY=%.1f)",
+			closedVerRect.Y, midOpenVerRect.Y, fullOpenVerRect.Y)
+	}
+
+	// Collapse animation keeps content mounted while shrinking smoothly back up.
+	if err := tt.Click(app.tr("settings.adv_title")); err != nil {
+		t.Fatalf("click advanced settings header to collapse: %v", err)
+	}
+	if app.advSettingsOpen {
+		t.Fatalf("expected advSettingsOpen=false after clicking header again")
+	}
+	tt.Advance(60 * time.Millisecond)
+	if !tt.HasText(app.tr("settings.adv_handshake")) {
+		t.Fatalf("expected advanced settings content kept mounted during collapse animation")
+	}
+	midCloseVerRect, ok := tt.Find(app.tr("settings.version"))
+	if !ok {
+		t.Fatalf("expected version label visible mid-collapse")
+	}
+	if !(closedVerRect.Y < midCloseVerRect.Y && midCloseVerRect.Y < fullOpenVerRect.Y) {
+		t.Fatalf("expected smooth animated collapse (closedY=%.1f < midCloseY=%.1f < openY=%.1f)",
+			closedVerRect.Y, midCloseVerRect.Y, fullOpenVerRect.Y)
+	}
+
+	// Fully collapsed after animation finishes.
+	tt.Advance(250 * time.Millisecond)
+	if tt.HasText(app.tr("settings.adv_handshake")) {
+		t.Fatalf("expected advanced settings fields unmounted after collapse finishes")
+	}
+	finalVerRect, ok := tt.Find(app.tr("settings.version"))
+	if !ok || math.Abs(float64(finalVerRect.Y-closedVerRect.Y)) > 0.5 {
+		t.Fatalf("expected version card to return to closed Y=%.1f, got Y=%.1f (ok=%v)",
+			closedVerRect.Y, finalVerRect.Y, ok)
+	}
+}

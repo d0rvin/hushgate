@@ -189,125 +189,129 @@ func (a *App) renderSettingsView(c *mdui.Context, snap model.Snapshot, pal palet
 
 func (a *App) renderAdvancedSettingsCard(c *mdui.Context, snap model.Snapshot, pal palette) {
 	th := c.Theme()
+	ringW := th.FocusRingWidth
+	if ringW <= 0 {
+		ringW = 2
+	}
 
-	mdui.Column(c).FillWidth().Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
+	mdui.Column(c).Key("adv-settings-card").FillWidth().Radius(14).Background(pal.cardBg).Border(1, pal.cardBorder).
 		Shadow(0, 2, 8, 0, pal.cardShadow).Clip().Children(func() {
-		// Collapsible header row
-		hdr := mdui.Row(c).Key("adv-settings-hdr").FillWidth().Padding(14, 18).
-			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Cursor(mdui.CursorPointer)
+		// Collapsible header row with synchronized chevron rotation and height reveal animation
+		disc := mdui.CollapsibleBase(c, &a.advSettingsOpen)
+		hdr := disc.Trigger.FillWidth().Padding(14, 18).
+			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).
+			Cursor(mdui.CursorPointer).FocusRingOffset(-ringW - 2)
 		if hdr.Hovered() {
 			hdr.Background(th.Text.Alpha(0.03))
 		}
-		targetDeg := float32(0)
-		if a.advSettingsOpen {
-			targetDeg = 90
-		}
-		deg := hdr.AnimateWith("adv-chev-rot", targetDeg, 180*time.Millisecond, mdui.EaseOut)
+		hdr.Transition(mdui.ElementTransition{Colors: true, Duration: 130 * time.Millisecond})
+
+		progress := disc.Progress()
 		hdr.Children(func() {
 			mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				mdui.Text(c, a.tr("settings.adv_title")).FontSize(13).Bold().TextColor(th.Text)
 				mdui.Text(c, a.tr("settings.adv_desc")).FontSize(12).TextColor(th.TextMuted)
 			})
-			mdui.Icon(c, a.icons.ActChevronRight).FontSize(15).TextColor(th.TextMuted).Rotate(deg)
+			mdui.Icon(c, a.icons.ActChevronRight).FontSize(15).TextColor(th.TextMuted).Rotate(90 * progress)
 		})
-		if hdr.Clicked() {
-			a.advSettingsOpen = !a.advSettingsOpen
-			if a.advSettingsOpen && !a.advSettingsLoaded {
-				a.syncAdvancedSettingsForm(snap.Config.Settings)
-			}
-		}
-
-		if !a.advSettingsOpen {
-			return
-		}
-		if !a.advSettingsLoaded {
+		if hdr.Changed() && a.advSettingsOpen && !a.advSettingsLoaded {
 			a.syncAdvancedSettingsForm(snap.Config.Settings)
 		}
 
-		parsed, fieldErrs, valid := a.validateAdvancedSettingsForm(snap.Config.Settings)
-		saveAdvanced := func() {
-			a.advFormSubmitted = true
-			p, _, ok := a.validateAdvancedSettingsForm(snap.Config.Settings)
-			if !ok {
-				return
+		panel := disc.Panel(func() {
+			if !a.advSettingsLoaded {
+				a.syncAdvancedSettingsForm(snap.Config.Settings)
 			}
-			if err := a.engine.UpdateAdvancedSettings(p); err != nil {
-				a.advFormErr = a.tr("err.save_failed")
-				return
-			}
-			a.syncAdvancedSettingsForm(p)
-			a.showToast(a.tr("settings.adv_saved"))
-		}
 
-		type advFieldDef struct {
-			key   string
-			title string
-			desc  string
-			val   *string
-			err   string
-		}
-		fields := []advFieldDef{
-			{"adv-handshake", a.tr("settings.adv_handshake"), a.tr("settings.adv_handshake_desc"), &a.advHandshakeSec, fieldErrs[0]},
-			{"adv-keepalive", a.tr("settings.adv_keepalive"), a.tr("settings.adv_keepalive_desc"), &a.advKeepAliveSec, fieldErrs[1]},
-			{"adv-backoff", a.tr("settings.adv_max_backoff"), a.tr("settings.adv_max_backoff_desc"), &a.advMaxBackoffSec, fieldErrs[2]},
-			{"adv-grace", a.tr("settings.adv_grace"), a.tr("settings.adv_grace_desc"), &a.advReconnectGraceSec, fieldErrs[3]},
-			{"adv-dial", a.tr("settings.adv_dial"), a.tr("settings.adv_dial_desc"), &a.advDialTimeoutSec, fieldErrs[4]},
-			{"adv-probe", a.tr("settings.adv_probe"), a.tr("settings.adv_probe_desc"), &a.advProbeIntervalSec, fieldErrs[5]},
-			{"adv-udp-idle", a.tr("settings.adv_udp_idle"), a.tr("settings.adv_udp_idle_desc"), &a.advUDPIdleSec, fieldErrs[6]},
-		}
-
-		for idx, f := range fields {
-			showErr := f.err != "" && (a.advFormSubmitted || a.advFormDirty[idx])
-			mdui.Row(c).Key(f.key).FillWidth().Padding(11, 18).
-				BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
-				Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
-				mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					mdui.Text(c, f.title).FontSize(12.5).Bold().TextColor(th.Text)
-					mdui.Text(c, f.desc).FontSize(11.5).TextColor(th.TextMuted)
-					if showErr {
-						mdui.Text(c, f.err).FontSize(11).TextColor(th.Danger)
-					}
-				})
-				mdui.Row(c).Shrink(0).AlignItems(mdui.Center).Gap(6).Children(func() {
-					inp := mdui.TextInput(c, f.val).Width(74).Invalid(showErr).OnSubmit(saveAdvanced)
-					if inp.Changed() {
-						a.advFormDirty[idx] = true
-						a.advFormErr = ""
-						parsed, fieldErrs, valid = a.validateAdvancedSettingsForm(snap.Config.Settings)
-					}
-					mdui.Text(c, "s").FontSize(12).TextColor(th.TextMuted).NoWrap()
-				})
-			})
-		}
-
-		curNorm := snap.Config.Settings.Normalize()
-		changed := !valid || parsed != curNorm
-		mdui.Row(c).FillWidth().Padding(12, 18).
-			BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
-			Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
-			if mdui.Button(c, a.tr("settings.adv_reset")).Clicked() {
-				defaults := model.DefaultSettings()
-				defaults.Language = snap.Config.Settings.Language
-				defaults.AllowLAN = snap.Config.Settings.AllowLAN
-				if err := a.engine.UpdateAdvancedSettings(defaults); err != nil {
+			parsed, fieldErrs, valid := a.validateAdvancedSettingsForm(snap.Config.Settings)
+			saveAdvanced := func() {
+				a.advFormSubmitted = true
+				p, _, ok := a.validateAdvancedSettingsForm(snap.Config.Settings)
+				if !ok {
+					return
+				}
+				if err := a.engine.UpdateAdvancedSettings(p); err != nil {
 					a.advFormErr = a.tr("err.save_failed")
-				} else {
-					a.syncAdvancedSettingsForm(defaults)
-					a.showToast(a.tr("settings.adv_reset_ok"))
+					return
 				}
+				a.syncAdvancedSettingsForm(p)
+				a.showToast(a.tr("settings.adv_saved"))
 			}
-			mdui.Row(c).AlignItems(mdui.Center).Gap(10).Children(func() {
-				if a.advFormErr != "" {
-					mdui.Text(c, a.advFormErr).FontSize(11.5).TextColor(th.Danger)
+
+			type advFieldDef struct {
+				key   string
+				title string
+				desc  string
+				val   *string
+				err   string
+			}
+			fields := []advFieldDef{
+				{"adv-handshake", a.tr("settings.adv_handshake"), a.tr("settings.adv_handshake_desc"), &a.advHandshakeSec, fieldErrs[0]},
+				{"adv-keepalive", a.tr("settings.adv_keepalive"), a.tr("settings.adv_keepalive_desc"), &a.advKeepAliveSec, fieldErrs[1]},
+				{"adv-backoff", a.tr("settings.adv_max_backoff"), a.tr("settings.adv_max_backoff_desc"), &a.advMaxBackoffSec, fieldErrs[2]},
+				{"adv-grace", a.tr("settings.adv_grace"), a.tr("settings.adv_grace_desc"), &a.advReconnectGraceSec, fieldErrs[3]},
+				{"adv-dial", a.tr("settings.adv_dial"), a.tr("settings.adv_dial_desc"), &a.advDialTimeoutSec, fieldErrs[4]},
+				{"adv-probe", a.tr("settings.adv_probe"), a.tr("settings.adv_probe_desc"), &a.advProbeIntervalSec, fieldErrs[5]},
+				{"adv-udp-idle", a.tr("settings.adv_udp_idle"), a.tr("settings.adv_udp_idle_desc"), &a.advUDPIdleSec, fieldErrs[6]},
+			}
+
+			for idx, f := range fields {
+				showErr := f.err != "" && (a.advFormSubmitted || a.advFormDirty[idx])
+				mdui.Row(c).Key(f.key).FillWidth().Padding(11, 18).
+					BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+					Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(12).Children(func() {
+					mdui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						mdui.Text(c, f.title).FontSize(12.5).Bold().TextColor(th.Text)
+						mdui.Text(c, f.desc).FontSize(11.5).TextColor(th.TextMuted)
+						if showErr {
+							mdui.Text(c, f.err).FontSize(11).TextColor(th.Danger)
+						}
+					})
+					mdui.Row(c).Shrink(0).AlignItems(mdui.Center).Gap(6).Children(func() {
+						inp := mdui.TextInput(c, f.val).Width(74).Invalid(showErr).OnSubmit(saveAdvanced)
+						if inp.Changed() {
+							a.advFormDirty[idx] = true
+							a.advFormErr = ""
+							parsed, fieldErrs, valid = a.validateAdvancedSettingsForm(snap.Config.Settings)
+						}
+						mdui.Text(c, "s").FontSize(12).TextColor(th.TextMuted).NoWrap()
+					})
+				})
+			}
+
+			curNorm := snap.Config.Settings.Normalize()
+			changed := !valid || parsed != curNorm
+			mdui.Row(c).FillWidth().Padding(12, 18).
+				BorderWidth(1, 0, 0, 0).BorderColor(th.Border).
+				Justify(mdui.SpaceBetween).AlignItems(mdui.Center).Gap(10).Children(func() {
+				if mdui.Button(c, a.tr("settings.adv_reset")).Clicked() {
+					defaults := model.DefaultSettings()
+					defaults.Language = snap.Config.Settings.Language
+					defaults.AllowLAN = snap.Config.Settings.AllowLAN
+					if err := a.engine.UpdateAdvancedSettings(defaults); err != nil {
+						a.advFormErr = a.tr("err.save_failed")
+					} else {
+						a.syncAdvancedSettingsForm(defaults)
+						a.showToast(a.tr("settings.adv_reset_ok"))
+					}
 				}
-				saveBtn := mdui.PrimaryButton(c, a.tr("modal.save"))
-				if !changed {
-					saveBtn.Disabled(true)
-				}
-				if saveBtn.Clicked() {
-					saveAdvanced()
-				}
+				mdui.Row(c).AlignItems(mdui.Center).Gap(10).Children(func() {
+					if a.advFormErr != "" {
+						mdui.Text(c, a.advFormErr).FontSize(11.5).TextColor(th.Danger)
+					}
+					saveBtn := mdui.PrimaryButton(c, a.tr("modal.save"))
+					if !changed {
+						saveBtn.Disabled(true)
+					}
+					if saveBtn.Clicked() {
+						saveAdvanced()
+					}
+				})
 			})
 		})
+		panel.FillWidth()
+		if progress < 1 {
+			panel.Opacity(min(float32(1), progress*1.25))
+		}
 	})
 }
