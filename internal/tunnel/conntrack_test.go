@@ -1,6 +1,7 @@
 package tunnel_test
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -8,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -198,6 +201,10 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 	one := make([]byte, 1)
 	if _, err := tcpConn.Read(one); err == nil {
 		t.Fatalf("expected forcibly closed TCP connection to fail read")
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("forcibly closed TCP connection timed out instead of closing: %v", err)
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("forcibly closed TCP connection timed out instead of closing: %v", err)
 	}
 
 	// 5. CloseAllConns clears remaining UDP active session, and ClearClosedConns clears closed ring.
@@ -218,5 +225,47 @@ func TestEngineConnectionTrackingAndForceClose(t *testing.T) {
 	eng.ClearClosedConns()
 	if len(eng.ConnSnapshot().Closed) != 0 {
 		t.Fatalf("expected 0 closed connections after ClearClosedConns")
+	}
+}
+
+// TestConnHandleSetCloserRaceAndFinishedGuard verifies that SetCloser invokes a
+// pre-forced closer asynchronously (preventing caller-mutex self-deadlock) and
+// becomes a no-op once Finish has already been called.
+func TestConnHandleSetCloserRaceAndFinishedGuard(t *testing.T) {
+	tr := tunnel.NewConnTracker(nil)
+
+	// Case 1: ForceClose fires between Track and SetCloser while caller holds its own mutex.
+	h1 := tr.Track(tunnel.ConnMeta{RuleID: "r1", Proto: model.ProtoUDP})
+	h1.ForceClose()
+
+	var callerMu sync.Mutex
+	closedCh := make(chan struct{}, 1)
+	callerMu.Lock()
+	h1.SetCloser(func() {
+		// Acquiring callerMu inside the closer would self-deadlock if SetCloser ran synchronously.
+		callerMu.Lock()
+		callerMu.Unlock()
+		closedCh <- struct{}{}
+	})
+	callerMu.Unlock()
+
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected pre-forced SetCloser callback to run asynchronously without deadlock")
+	}
+	h1.Finish("")
+
+	// Case 2: SetCloser after Finish must not invoke the closer even if ForceClose was called.
+	h2 := tr.Track(tunnel.ConnMeta{RuleID: "r2", Proto: model.ProtoTCP})
+	h2.ForceClose()
+	h2.Finish("done")
+	var calledAfterFinish atomic.Bool
+	h2.SetCloser(func() {
+		calledAfterFinish.Store(true)
+	})
+	time.Sleep(50 * time.Millisecond)
+	if calledAfterFinish.Load() {
+		t.Fatalf("SetCloser invoked callback after Finish")
 	}
 }

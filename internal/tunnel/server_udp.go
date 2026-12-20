@@ -67,12 +67,14 @@ type serverUDPSession struct {
 
 type serverUDPRelay struct {
 	stream   io.ReadWriteCloser
-	writeMu  sync.Mutex // serializes concurrent outbound frame writes across all peer readers
+	writeMu  sync.Mutex // serializes concurrent outbound frame writes and guards scratch
+	scratch  []byte
 	target   *net.UDPAddr
 	opts     UDPOptions
 	mu       sync.Mutex
 	sessions map[uint32]*serverUDPSession
 	closed   atomic.Bool
+	wg       sync.WaitGroup
 }
 
 // handleUDPStream bridges one Yamux UDP stream to independent per-PeerID egress UDP sockets.
@@ -80,18 +82,27 @@ type serverUDPRelay struct {
 // NAT session isolation while enforcing bounded memory/FD usage via LRU + idle eviction.
 func handleUDPStream(ctx context.Context, stream io.ReadWriteCloser, target *net.UDPAddr, opts UDPOptions) error {
 	opts = opts.withDefaults()
+	scratchPtr := getUDPBuf()
+	defer putUDPBuf(scratchPtr)
+
 	r := &serverUDPRelay{
 		stream:   stream,
+		scratch:  *scratchPtr,
 		target:   target,
 		opts:     opts,
 		sessions: make(map[uint32]*serverUDPSession),
 	}
 
 	sweepCtx, cancelSweep := context.WithCancel(ctx)
-	defer cancelSweep()
+	defer r.wg.Wait()
 	defer r.closeAll()
+	defer cancelSweep()
 
-	go r.sweepLoop(sweepCtx)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.sweepLoop(sweepCtx)
+	}()
 
 	readBufPtr := getUDPBuf()
 	defer putUDPBuf(readBufPtr)
@@ -159,9 +170,13 @@ func (r *serverUDPRelay) getOrCreateSession(peerID uint32) (*serverUDPSession, e
 		r.evictOldestLocked()
 	}
 	r.sessions[peerID] = s
+	r.wg.Add(1)
 	r.mu.Unlock()
 
-	go r.readPeerLoop(s)
+	go func() {
+		defer r.wg.Done()
+		r.readPeerLoop(s)
+	}()
 	return s, nil
 }
 
@@ -172,9 +187,7 @@ func (r *serverUDPRelay) readPeerLoop(s *serverUDPSession) {
 	defer putUDPBuf(bufPtr)
 	readBuf := (*bufPtr)[:r.opts.MaxDatagram]
 
-	scratchPtr := getUDPBuf()
-	defer putUDPBuf(scratchPtr)
-	scratch := *scratchPtr
+	writeTimeout := max(r.opts.IdleTimeout, 5*time.Second)
 
 	for {
 		_ = s.conn.SetReadDeadline(time.Now().Add(r.opts.IdleTimeout))
@@ -192,7 +205,18 @@ func (r *serverUDPRelay) readPeerLoop(s *serverUDPSession) {
 		s.lastActive.Store(time.Now().UnixNano())
 
 		r.writeMu.Lock()
-		werr := protocol.WriteUDPFrame(r.stream, scratch, s.peerID, readBuf[:n])
+		if r.closed.Load() {
+			r.writeMu.Unlock()
+			return
+		}
+		sw, hasWD := r.stream.(interface{ SetWriteDeadline(time.Time) error })
+		if hasWD {
+			_ = sw.SetWriteDeadline(time.Now().Add(writeTimeout))
+		}
+		werr := protocol.WriteUDPFrame(r.stream, r.scratch, s.peerID, readBuf[:n])
+		if werr == nil && hasWD {
+			_ = sw.SetWriteDeadline(time.Time{})
+		}
 		r.writeMu.Unlock()
 		if werr != nil {
 			if d, ok := r.stream.(interface{ SetDeadline(time.Time) error }); ok {
@@ -255,6 +279,9 @@ func (r *serverUDPRelay) removeSession(peerID uint32, target *serverUDPSession) 
 
 func (r *serverUDPRelay) closeAll() {
 	r.closed.Store(true)
+	if d, ok := r.stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = d.SetWriteDeadline(time.Now())
+	}
 	r.mu.Lock()
 	all := make([]*serverUDPSession, 0, len(r.sessions))
 	for id, s := range r.sessions {

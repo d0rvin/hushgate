@@ -4,6 +4,7 @@ package tunnel
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
@@ -11,12 +12,27 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/d0rvin/hushgate/internal/model"
 )
 
 // Scanning /proc/<pid>/fd can take tens of milliseconds on busy desktops, so run asynchronously.
 const procLookupAsync = true
+
+type cachedProcName struct {
+	name      string
+	expiresAt time.Time
+}
+
+var (
+	// Cap concurrent /proc/*/fd scans so connection bursts cannot spike CPU or FD usage.
+	linuxProcScanSem = make(chan struct{}, 2)
+
+	procNameMu    sync.Mutex
+	procNameCache = map[string]cachedProcName{}
+)
 
 // lookupLocalProcess resolves the executable name owning a local IPv4/IPv6 TCP or UDP
 // client socket on Linux by scanning /proc/net/* and matching socket inodes in /proc/<pid>/fd.
@@ -25,35 +41,51 @@ func lookupLocalProcess(proto model.Protocol, src netip.AddrPort, localListenPor
 	if !ip.IsValid() || !ip.IsLoopback() {
 		return ""
 	}
-	var procFile string
+	var procFiles []string
 	switch proto {
 	case model.ProtoTCP:
 		if ip.Is4() {
-			procFile = "/proc/net/tcp"
+			// Dual-stack AF_INET6 clients connecting to 127.0.0.1 appear only in /proc/net/tcp6.
+			procFiles = []string{"/proc/net/tcp", "/proc/net/tcp6"}
 		} else {
-			procFile = "/proc/net/tcp6"
+			procFiles = []string{"/proc/net/tcp6"}
 		}
 	case model.ProtoUDP:
 		if ip.Is4() {
-			procFile = "/proc/net/udp"
+			// Dual-stack AF_INET6 UDP sockets sending to 127.0.0.1 appear only in /proc/net/udp6.
+			procFiles = []string{"/proc/net/udp", "/proc/net/udp6"}
 		} else {
-			procFile = "/proc/net/udp6"
+			procFiles = []string{"/proc/net/udp6"}
 		}
 	default:
 		return ""
 	}
 
-	inode := findLinuxSocketInode(procFile, proto == model.ProtoTCP, ip, src.Port(), localListenPort)
+	isTCP := proto == model.ProtoTCP
+	var inode, wildcardInode string
+	for _, procFile := range procFiles {
+		exact, wild := findLinuxSocketInode(procFile, isTCP, ip, src.Port(), localListenPort)
+		if exact != "" {
+			inode = exact
+			break
+		}
+		if wild != "" && wildcardInode == "" {
+			wildcardInode = wild
+		}
+	}
+	if inode == "" {
+		inode = wildcardInode
+	}
 	if inode == "" {
 		return ""
 	}
 	return findLinuxProcessBySocketInode(inode)
 }
 
-func findLinuxSocketInode(path string, checkRemote bool, srcIP netip.Addr, srcPort, listenPort uint16) string {
+func findLinuxSocketInode(path string, checkRemote bool, srcIP netip.Addr, srcPort, listenPort uint16) (exactInode, wildcardInode string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer func() { _ = f.Close() }()
 
@@ -62,11 +94,15 @@ func findLinuxSocketInode(path string, checkRemote bool, srcIP netip.Addr, srcPo
 
 	sc := bufio.NewScanner(f)
 	if !sc.Scan() { // skip header
-		return ""
+		return "", ""
 	}
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 10 {
+			continue
+		}
+		inode := fields[9]
+		if inode == "" || inode == "0" {
 			continue
 		}
 		lParts := strings.Split(fields[1], ":")
@@ -80,12 +116,15 @@ func findLinuxSocketInode(path string, checkRemote bool, srcIP netip.Addr, srcPo
 			}
 		}
 		if parsed, ok := parseProcNetHexIP(lParts[0]); ok {
-			if parsed == srcIP || (!checkRemote && parsed.IsUnspecified()) {
-				return fields[9]
+			if parsed == srcIP {
+				return inode, ""
+			}
+			if !checkRemote && parsed.IsUnspecified() && wildcardInode == "" {
+				wildcardInode = inode
 			}
 		}
 	}
-	return ""
+	return "", wildcardInode
 }
 
 func parseProcNetHexIP(hexStr string) (netip.Addr, bool) {
@@ -94,23 +133,32 @@ func parseProcNetHexIP(hexStr string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	if len(raw) == 4 {
-		// Linux /proc/net/tcp stores IPv4 in host (little-endian on x86/arm64) 32-bit word order.
-		return netip.AddrFrom4([4]byte{raw[3], raw[2], raw[1], raw[0]}), true
+		// Linux /proc/net/{tcp,udp} prints each 32-bit network-order word via host-order %08X.
+		var b [4]byte
+		binary.NativeEndian.PutUint32(b[:], binary.BigEndian.Uint32(raw))
+		return netip.AddrFrom4(b), true
 	}
 	if len(raw) == 16 {
 		var b [16]byte
 		for w := 0; w < 4; w++ {
-			b[w*4+0] = raw[w*4+3]
-			b[w*4+1] = raw[w*4+2]
-			b[w*4+2] = raw[w*4+1]
-			b[w*4+3] = raw[w*4+0]
+			binary.NativeEndian.PutUint32(b[w*4:w*4+4], binary.BigEndian.Uint32(raw[w*4:w*4+4]))
 		}
-		return netip.AddrFrom16(b), true
+		return netip.AddrFrom16(b).Unmap(), true
 	}
 	return netip.Addr{}, false
 }
 
 func findLinuxProcessBySocketInode(inode string) string {
+	if inode == "" || inode == "0" {
+		return ""
+	}
+	select {
+	case linuxProcScanSem <- struct{}{}:
+		defer func() { <-linuxProcScanSem }()
+	default:
+		return ""
+	}
+
 	target := "socket:[" + inode + "]"
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -124,20 +172,58 @@ func findLinuxProcessBySocketInode(inode string) string {
 		if _, err := strconv.Atoi(ent.Name()); err != nil {
 			continue
 		}
-		fdDir := filepath.Join("/proc", ent.Name(), "fd")
-		fds, err := os.ReadDir(fdDir)
-		if err != nil {
-			continue
+		if procHasSocketInode(ent.Name(), target) {
+			return queryLinuxProcessName(ent.Name())
 		}
-		for _, fd := range fds {
-			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
-			if err == nil && link == target {
-				if comm, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "comm")); err == nil {
-					return strings.TrimSpace(string(comm))
-				}
-				return ""
+	}
+	if procHasSocketInode(self, target) {
+		return queryLinuxProcessName(self)
+	}
+	return ""
+}
+
+func procHasSocketInode(pid, target string) bool {
+	fdDir := filepath.Join("/proc", pid, "fd")
+	fds, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false
+	}
+	for _, fd := range fds {
+		link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		if err == nil && link == target {
+			return true
+		}
+	}
+	return false
+}
+
+func queryLinuxProcessName(pid string) string {
+	now := time.Now()
+	procNameMu.Lock()
+	if c, ok := procNameCache[pid]; ok && now.Before(c.expiresAt) {
+		procNameMu.Unlock()
+		return c.name
+	}
+	procNameMu.Unlock()
+
+	comm, err := os.ReadFile(filepath.Join("/proc", pid, "comm"))
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSpace(string(comm))
+	if name == "" {
+		return ""
+	}
+
+	procNameMu.Lock()
+	if len(procNameCache) > 256 {
+		for k, v := range procNameCache {
+			if now.After(v.expiresAt) {
+				delete(procNameCache, k)
 			}
 		}
 	}
-	return ""
+	procNameCache[pid] = cachedProcName{name: name, expiresAt: now.Add(5 * time.Second)}
+	procNameMu.Unlock()
+	return name
 }

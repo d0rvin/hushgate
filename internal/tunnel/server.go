@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,6 +70,11 @@ type Server struct {
 	baseCancel   context.CancelFunc
 	handshakeSem chan struct{}
 	sessSeq      atomic.Int64
+
+	mu         sync.Mutex
+	closed     bool
+	activeWG   sync.WaitGroup
+	serveErrCh chan error
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -94,7 +100,7 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.MaxConcurrentHandshakes = defaultMaxConcurrentHandshakes
 	}
 	if cfg.ReplayCache == nil {
-		replayTTL := max(noise.DefaultReplayTTL, 2*cfg.MaxClockSkew)
+		replayTTL := max(noise.DefaultReplayTTL, 2*cfg.MaxClockSkew+5*time.Second)
 		cfg.ReplayCache = noise.NewReplayCache(replayTTL, noise.DefaultReplayMaxEntries)
 	}
 	if cfg.Logger == nil {
@@ -106,15 +112,23 @@ func NewServer(cfg ServerConfig) *Server {
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
 		handshakeSem: make(chan struct{}, cfg.MaxConcurrentHandshakes),
+		serveErrCh:   make(chan error, 1),
 	}
 	s.httpServer = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
-	// Cancel hijacked handshakes/sessions right after http.Server closes its listener
-	// so reconnecting clients cannot race back into an already-shutting-down listener.
-	s.httpServer.RegisterOnShutdown(baseCancel)
+	// Mark closing and cancel hijacked handshakes/sessions right after http.Server closes
+	// its listener so reconnecting clients cannot race into a shutting-down server.
+	s.httpServer.RegisterOnShutdown(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		baseCancel()
+	})
 	return s
 }
 
@@ -134,34 +148,85 @@ func (s *Server) Start() (net.Addr, error) {
 		return nil, fmt.Errorf("listen %s: %w", s.cfg.ListenAddr, err)
 	}
 	go func() {
-		if err := s.httpServer.Serve(rawLn); err != nil && err != http.ErrServerClosed {
+		if err := s.httpServer.Serve(rawLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.cfg.Logger.Printf("server stopped with error: %v", err)
+			select {
+			case s.serveErrCh <- err:
+			default:
+			}
 		}
 	}()
 	return rawLn.Addr(), nil
 }
 
-// Shutdown gracefully stops accepting new connections and cancels all active handshakes
-// and hijacked WS/Noise/Yamux sessions so backend sockets are closed cleanly.
+// ServeErr receives any unexpected fatal error returned by the underlying HTTP server loop.
+func (s *Server) ServeErr() <-chan error {
+	return s.serveErrCh
+}
+
+func (s *Server) tryTrackActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.activeWG.Add(1)
+	return true
+}
+
+// Shutdown gracefully stops accepting new connections, cancels all active handshakes
+// and hijacked WS/Noise/Yamux sessions, and waits for them to finish closing up to ctx.
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.httpServer.Shutdown(ctx)
 	s.baseCancel()
-	return err
+	if err != nil {
+		_ = s.httpServer.Close()
+	}
+
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return err
+	case <-ctx.Done():
+		if err == nil {
+			return ctx.Err()
+		}
+		return err
+	}
+}
+
+// rejectNotFound returns a stealthy 404 Not Found and closes the connection with bounded
+// deadlines so stalled request bodies (e.g. POST with Content-Length > 0) cannot hang
+// net/http's post-handler body drain. Only call on non-hijacked paths.
+func rejectNotFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Connection", "close")
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now())
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	http.NotFound(w, r)
 }
 
 // ServeHTTP handles incoming HTTP requests; non-WS, wrong-path, or wrong-subprotocol
 // traffic gets a stealthy standard 404 Not Found without leaking 426 or 101+Close.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.NoiseKey == nil || s.cfg.NoiseKey.Curve() != ecdh.P384() || strings.TrimSpace(s.cfg.Token) == "" {
-		http.NotFound(w, r)
+		rejectNotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodGet || r.URL.Path != s.cfg.Path {
-		http.NotFound(w, r)
+		rejectNotFound(w, r)
 		return
 	}
 	if !isValidWSUpgradeRequest(r) {
-		http.NotFound(w, r)
+		rejectNotFound(w, r)
 		return
 	}
 
@@ -170,7 +235,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case s.handshakeSem <- struct{}{}:
 	default:
 		s.cfg.Logger.Printf("pre-auth handshake limit (%d) reached, rejecting %s", s.cfg.MaxConcurrentHandshakes, peerLogAddr(r))
-		http.NotFound(w, r)
+		rejectNotFound(w, r)
 		return
 	}
 	semHeld := true
@@ -182,9 +247,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseSem()
 
+	if !s.tryTrackActive() {
+		rejectNotFound(w, r)
+		return
+	}
+	defer s.activeWG.Done()
+
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{protocol.Subprotocol},
-		InsecureSkipVerify: true, // non-browser native clients send no Origin
+		Subprotocols: []string{protocol.Subprotocol},
 	})
 	if err != nil {
 		s.cfg.Logger.Printf("ws accept failed from %s: %v", peerLogAddr(r), err)
@@ -233,9 +303,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ymCfg.KeepAliveInterval = s.cfg.KeepAlive
 	ymCfg.ConnectionWriteTimeout = yamuxWriteTimeout(s.cfg.KeepAlive)
 	ymCfg.MaxStreamWindowSize = 2 * 1024 * 1024
-	// Disable Yamux's unconditional half-close timer so long-running TCP half-closed
-	// transfers (>5m in the remaining open direction) are never forcibly RST-killed.
-	ymCfg.StreamCloseTimeout = 0
+	// Keep Yamux's 5-minute half-close timeout so abandoned or force-closed streams
+	// are reaped instead of leaking receive buffers and stream map entries indefinitely.
+	ymCfg.StreamCloseTimeout = 5 * time.Minute
 	ymCfg.LogOutput = io.Discard
 
 	session, err := yamux.Server(secureConn, ymCfg)
@@ -252,12 +322,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.cfg.Logger.Printf("session#%d closed (%v)", sessID, err)
 			return
 		}
-		go s.handleStream(sessCtx, stream)
+		s.activeWG.Add(1)
+		go func(st *yamux.Stream) {
+			defer s.activeWG.Done()
+			s.handleStream(sessCtx, st)
+		}(stream)
 	}
 }
 
 func isValidWSUpgradeRequest(r *http.Request) bool {
 	if !r.ProtoAtLeast(1, 1) {
+		return false
+	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		return false
+	}
+	// Native HushGate clients never send an Origin header; return stealth 404 before
+	// acquiring handshakeSem to block cross-origin browser probing/DoS.
+	if r.Header.Get("Origin") != "" {
 		return false
 	}
 	if !headerContainsToken(r.Header, "Upgrade", "websocket", true) {
@@ -371,6 +453,15 @@ func (s *Server) handleTCPDial(ctx context.Context, stream *yamux.Stream, target
 	if err := protocol.WriteResponse(stream, protocol.StatusOK, nil); err != nil {
 		return
 	}
+	// Immediately close backend and stream if the session drops or Server.Shutdown runs,
+	// since yamux.Session.Close() causes stream.Read to return io.EOF (which Pipe treats as
+	// half-close) and otherwise leaves dst.Read blocked if the backend doesn't close on FIN.
+	stopCloseOnCancel := context.AfterFunc(ctx, func() {
+		_ = dst.Close()
+		_ = stream.Close()
+	})
+	defer stopCloseOnCancel()
+
 	Pipe(stream, dst)
 }
 
@@ -450,7 +541,7 @@ func dialTCPCandidates(ctx context.Context, timeout, keepAlive time.Duration, ad
 		conn net.Conn
 		err  error
 	}
-	resCh := make(chan dialRes, len(ordered))
+	resCh := make(chan dialRes)
 	var won atomic.Bool
 
 	startDial := func(ip netip.Addr) {

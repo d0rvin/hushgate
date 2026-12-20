@@ -65,17 +65,22 @@ func (h *ConnHandle) AddDownload(n int64) {
 }
 
 // SetCloser registers or replaces the teardown callback invoked by ForceClose.
-// If ForceClose was already triggered concurrently, fn is executed immediately.
+// If ForceClose was already triggered concurrently, fn is executed asynchronously
+// so callers holding their own mutexes cannot self-deadlock.
 func (h *ConnHandle) SetCloser(fn func()) {
 	if h == nil {
 		return
 	}
 	h.closeMu.Lock()
+	if h.finished {
+		h.closeMu.Unlock()
+		return
+	}
 	alreadyForced := h.forceClosed
 	h.closeFn = fn
 	h.closeMu.Unlock()
 	if alreadyForced && fn != nil {
-		fn()
+		go fn()
 	}
 }
 

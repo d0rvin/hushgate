@@ -25,13 +25,16 @@ func ParseCIDRAllowlist(raw string) (*CIDRAllowlist, error) {
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
-			continue
+			return nil, fmt.Errorf("invalid empty CIDR entry in %q", raw)
 		}
 		pfx, err := netip.ParsePrefix(p)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CIDR %q: %w", p, err)
 		}
 		prefixes = append(prefixes, pfx.Masked())
+	}
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("allowlist %q contains no valid CIDRs", raw)
 	}
 	return &CIDRAllowlist{prefixes: prefixes}, nil
 }

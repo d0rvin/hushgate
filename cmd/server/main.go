@@ -115,6 +115,18 @@ func main() {
 	if !strings.HasPrefix(normalizedPath, "/") {
 		normalizedPath = "/" + normalizedPath
 	}
+	if err := protocol.ValidateWSPath(normalizedPath); err != nil {
+		logger.Fatalf("invalid --path %q: %v", normalizedPath, err)
+	}
+
+	pairingCode := protocol.FormatPairingCode(protocol.PairingInfo{
+		Path:      normalizedPath,
+		PublicKey: id.PublicKey,
+		Token:     id.Token,
+	})
+	if pairingCode == "" {
+		logger.Fatalf("failed to format pairing code for --path %q", normalizedPath)
+	}
 
 	srv := tunnel.NewServer(tunnel.ServerConfig{
 		ListenAddr:              *listenAddr,
@@ -139,12 +151,6 @@ func main() {
 		logger.Fatalf("start server: %v", err)
 	}
 
-	pairingCode := protocol.FormatPairingCode(protocol.PairingInfo{
-		Path:      normalizedPath,
-		PublicKey: id.PublicKey,
-		Token:     id.Token,
-	})
-
 	fmt.Println("============================================================")
 	fmt.Printf("HushGate Relay Server %s (%s) [%s/%s]\n", version.GetVersion(), version.GetShortCommit(), runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("Listening   : http://%s%s (plain HTTP/WS + Noise_NKpsk0)\n", boundAddr.String(), normalizedPath)
@@ -162,13 +168,24 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	sig := <-sigCh
-	logger.Printf("received signal %s, shutting down...", sig)
+	defer signal.Stop(sigCh)
+
+	var exitCode int
+	select {
+	case sig := <-sigCh:
+		logger.Printf("received signal %s, shutting down...", sig)
+	case err := <-srv.ServeErr():
+		logger.Printf("server stopped unexpectedly: %v, shutting down...", err)
+		exitCode = 1
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Printf("shutdown error: %v", err)
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 
